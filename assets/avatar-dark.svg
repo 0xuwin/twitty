@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="av_dark_bg" gradientUnits="userSpaceOnUse" x1="180" y1="0" x2="840" y2="1024">
+      <stop offset="0%" stop-color="#141924"/>
+      <stop offset="50%" stop-color="#0C0F16"/>
+      <stop offset="100%" stop-color="#07090E"/>
+    </linearGradient>
+    <radialGradient id="av_dark_amb" cx="48%" cy="46%" r="56%">
+      <stop offset="0%" stop-color="#1D9BF0" stop-opacity="0.07"/>
+      <stop offset="60%" stop-color="#1D9BF0" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#07090E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="av_dark_body" gradientUnits="userSpaceOnUse" x1="480" y1="330" x2="620" y2="660">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#F7FAFE"/>
+      <stop offset="82%" stop-color="#DFEAF6"/>
+      <stop offset="100%" stop-color="#C4D6EA"/>
+    </linearGradient>
+    <linearGradient id="av_dark_wingUp" gradientUnits="userSpaceOnUse" x1="252" y1="216" x2="452" y2="438">
+      <stop offset="0%" stop-color="#70D0FF"/>
+      <stop offset="48%" stop-color="#25A3F5"/>
+      <stop offset="82%" stop-color="#1275C8"/>
+      <stop offset="100%" stop-color="#094888"/>
+    </linearGradient>
+    <linearGradient id="av_dark_wingDn" gradientUnits="userSpaceOnUse" x1="560" y1="560" x2="730" y2="746">
+      <stop offset="0%" stop-color="#07386E"/>
+      <stop offset="28%" stop-color="#0E5FAE"/>
+      <stop offset="70%" stop-color="#1D92E9"/>
+      <stop offset="100%" stop-color="#48BEFF"/>
+    </linearGradient>
+    <linearGradient id="av_dark_rimBody" gradientUnits="userSpaceOnUse" x1="490" y1="426" x2="860" y2="350">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+    </linearGradient>
+    <linearGradient id="av_dark_rimWing" gradientUnits="userSpaceOnUse" x1="248" y1="212" x2="492" y2="384">
+      <stop offset="0%" stop-color="#E6F8FF" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#7DD3FC" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="av_dark_seamMask">
+      <rect width="1024" height="1024" fill="white"/>
+      <path d="M 186 734 C 280 632, 384 522, 492 426 C 562 364, 628 318, 692 306 C 742 296, 786 310, 824 336 C 836 344, 848 348, 860 350 C 828 370, 798 380, 768 384 C 754 386, 742 396, 730 412 C 684 474, 628 532, 558 584 C 452 662, 336 728, 202 794 C 242 740, 274 696, 302 664 C 264 690, 226 714, 186 734 Z" fill="black" stroke="black" stroke-width="32" stroke-linejoin="round"/>
+    </mask>
+    <clipPath id="av_dark_upClip"><path d="M 0 0 L 1024 0 L 1024 120 L 120 1024 L 0 1024 Z"/></clipPath>
+    <clipPath id="av_dark_dnClip"><path d="M 1024 120 L 1024 1024 L 120 1024 Z"/></clipPath>
+    <clipPath id="av_dark_bodyClip"><path d="M 186 734 C 280 632, 384 522, 492 426 C 562 364, 628 318, 692 306 C 742 296, 786 310, 824 336 C 836 344, 848 348, 860 350 C 828 370, 798 380, 768 384 C 754 386, 742 396, 730 412 C 684 474, 628 532, 558 584 C 452 662, 336 728, 202 794 C 242 740, 274 696, 302 664 C 264 690, 226 714, 186 734 Z"/></clipPath>
+    <clipPath id="av_dark_wingClip"><path d="M 248 212 C 360 258, 466 342, 548 446 C 626 542, 686 634, 732 748 C 634 712, 548 648, 470 558 C 378 452, 296 338, 248 212 Z"/></clipPath>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#av_dark_bg)"/>
+  <rect width="1024" height="1024" fill="url(#av_dark_amb)"/>
+  <g transform="translate(-4, 6)">
+    <g mask="url(#av_dark_seamMask)">
+      <path d="M 248 212 C 360 258, 466 342, 548 446 C 626 542, 686 634, 732 748 C 634 712, 548 648, 470 558 C 378 452, 296 338, 248 212 Z" fill="url(#av_dark_wingUp)" clip-path="url(#av_dark_upClip)"/>
+      <path d="M 248 212 C 360 258, 466 342, 548 446 C 626 542, 686 634, 732 748 C 634 712, 548 648, 470 558 C 378 452, 296 338, 248 212 Z" fill="url(#av_dark_wingDn)" clip-path="url(#av_dark_dnClip)"/>
+      <path d="M 248 212 C 336 248, 420 308, 492 384" fill="none" stroke="url(#av_dark_rimWing)" stroke-width="3.5" stroke-linecap="round" clip-path="url(#av_dark_wingClip)"/>
+    </g>
+    <path d="M 186 734 C 280 632, 384 522, 492 426 C 562 364, 628 318, 692 306 C 742 296, 786 310, 824 336 C 836 344, 848 348, 860 350 C 828 370, 798 380, 768 384 C 754 386, 742 396, 730 412 C 684 474, 628 532, 558 584 C 452 662, 336 728, 202 794 C 242 740, 274 696, 302 664 C 264 690, 226 714, 186 734 Z" fill="url(#av_dark_body)"/>
+    <path d="M 492 426 C 562 364, 628 318, 692 306 C 742 296, 786 310, 824 336 C 836 344, 848 348, 860 350" fill="none" stroke="url(#av_dark_rimBody)" stroke-width="3.5" stroke-linecap="round" clip-path="url(#av_dark_bodyClip)"/>
+  </g>
+</svg>

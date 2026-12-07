@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 768" width="1920" height="768">
+  <defs>
+    
+    <linearGradient id="b3_bg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1920" y2="768">
+      <stop offset="0%" stop-color="#0E121B"/>
+      <stop offset="50%" stop-color="#090C13"/>
+      <stop offset="100%" stop-color="#05070B"/>
+    </linearGradient>
+    
+    <radialGradient id="b3_amb" cx="62%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#1D9BF0" stop-opacity="0.12"/>
+      <stop offset="60%" stop-color="#0EA5E9" stop-opacity="0.025"/>
+      <stop offset="100%" stop-color="#05070B" stop-opacity="0"/>
+    </radialGradient>
+    
+    <linearGradient id="b3_wu" gradientUnits="userSpaceOnUse" x1="560" y1="-60" x2="1120" y2="460">
+      <stop offset="0%" stop-color="#7AD4FF"/>
+      <stop offset="45%" stop-color="#22A0F2"/>
+      <stop offset="82%" stop-color="#0F6EC4"/>
+      <stop offset="100%" stop-color="#073C75"/>
+    </linearGradient>
+    
+    <linearGradient id="b3_wd" gradientUnits="userSpaceOnUse" x1="1120" y1="420" x2="1540" y2="860">
+      <stop offset="0%" stop-color="#063163"/>
+      <stop offset="30%" stop-color="#0E5FAE"/>
+      <stop offset="72%" stop-color="#1D93EA"/>
+      <stop offset="100%" stop-color="#4AC0FF"/>
+    </linearGradient>
+    
+    <linearGradient id="b3_bd" gradientUnits="userSpaceOnUse" x1="680" y1="120" x2="1480" y2="680">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="42%" stop-color="#F2F7FD"/>
+      <stop offset="78%" stop-color="#D3E2F3"/>
+      <stop offset="100%" stop-color="#AFC7E2"/>
+    </linearGradient>
+    
+    <linearGradient id="b3_sec" gradientUnits="userSpaceOnUse" x1="0" y1="768" x2="1100" y2="0">
+      <stop offset="0%" stop-color="#1E293B" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#1E293B" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#334155" stop-opacity="0.12"/>
+    </linearGradient>
+    <mask id="b3_seam">
+      <rect width="1920" height="768" fill="white"/>
+      <path d="M 340 890 C 620 640, 880 410, 1175 230 C 1390 98, 1605 22, 1880 18 C 1705 150, 1525 290, 1320 430 C 1030 628, 720 778, 340 890 Z" fill="black" stroke="black" stroke-width="46" stroke-linejoin="round"/>
+    </mask>
+    <clipPath id="b3_up"><path d="M 0 0 L 1920 0 L 1920 20 L 360 890 L 0 890 Z"/></clipPath>
+    <clipPath id="b3_dn"><path d="M 1920 20 L 1920 890 L 360 890 Z"/></clipPath>
+    <clipPath id="b3_bc"><path d="M 340 890 C 620 640, 880 410, 1175 230 C 1390 98, 1605 22, 1880 18 C 1705 150, 1525 290, 1320 430 C 1030 628, 720 778, 340 890 Z"/></clipPath>
+    <clipPath id="b3_wc"><path d="M 560 -90 C 840 70, 1080 250, 1270 460 C 1410 615, 1515 745, 1610 890 C 1380 810, 1185 675, 1015 495 C 820 288, 660 105, 560 -90 Z"/></clipPath>
+  </defs>
+
+  <rect width="1920" height="768" fill="url(#b3_bg)"/>
+  <rect width="1920" height="768" fill="url(#b3_amb)"/>
+
+  <!-- Whisper-quiet sculptural flight wake on the left-center -->
+  <path d="M -80 860 C 240 580, 560 320, 940 80 L 1160 -60 C 740 220, 390 510, 80 860 Z" fill="url(#b3_sec)"/>
+
+  <!-- Monumental crossing cobalt wing blade with razor-even negative-space canyon & real seam occlusion -->
+  <g mask="url(#b3_seam)">
+    <path d="M 560 -90 C 840 70, 1080 250, 1270 460 C 1410 615, 1515 745, 1610 890 C 1380 810, 1185 675, 1015 495 C 820 288, 660 105, 560 -90 Z" fill="url(#b3_wu)" clip-path="url(#b3_up)"/>
+    <path d="M 560 -90 C 840 70, 1080 250, 1270 460 C 1410 615, 1515 745, 1610 890 C 1380 810, 1185 675, 1015 495 C 820 288, 660 105, 560 -90 Z" fill="url(#b3_wd)" clip-path="url(#b3_dn)"/>
+    <path
+      d="M 560 -90 C 800 50, 1020 200, 1180 360"
+      fill="none"
+      stroke="#E0F6FF"
+      stroke-opacity="0.6"
+      stroke-width="3.5"
+      clip-path="url(#b3_wc)"
+    />
+  </g>
+
+  <!-- Sweeping porcelain / anodized-obsidian primary aerodynamic horizon blade -->
+  <path d="M 340 890 C 620 640, 880 410, 1175 230 C 1390 98, 1605 22, 1880 18 C 1705 150, 1525 290, 1320 430 C 1030 628, 720 778, 340 890 Z" fill="url(#b3_bd)"/>
+  <path
+    d="M 340 890 C 620 640, 880 410, 1175 230 C 1390 98, 1605 22, 1880 18"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-opacity="0.55"
+    stroke-width="3.5"
+    clip-path="url(#b3_bc)"
+  />
+</svg>
