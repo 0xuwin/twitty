@@ -1,31 +1,32 @@
-"""Render internal Tweet models into native Discord Embed cards + link buttons.
-
-Layout:
-- Original post: single Embed with native 20px circular author avatar, clickable
-  full display name + handle, up to 4-image 2x2 photo grid (or video thumbnail),
-  media-count footer + localized timestamp, and persistent link buttons.
-- Retweet / Quote: dual-card nesting — primary colored Embed for the tracked
-  account followed by a secondary slate Embed for the referenced post (so both
-  authors get native circular avatars and full clickable names).
-- Video / GIF: single clean card showing the thumbnail, media count in the
-  footer, and a direct `Watch video` link button.
-"""
+"""Render Tweet models and subscriptions into native Discord Embeds + link buttons."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import discord
 
-from ...core.subscription import Subscription
-from ...core.tweety.models import Media, Tweet, User
-from ...utils.text import escape_markdown, truncate
+from ...db import Subscription
+from ...twitter import Media, Tweet, User
 
 _COLORS = {"tweet": 0x1D9BF0, "retweet": 0x00BA7C, "quote": 0x7C5CFF}
 _NESTED_COLOR = 0x4E5058
 _VERBS = {"tweet": "posted", "retweet": "retweeted", "quote": "quoted"}
 _KIND_LABELS = {"tweet": "Post", "retweet": "Retweet", "quote": "Quote"}
-_MAX_GRID_IMAGES = 4
+_URL_RE, _MD_RE = re.compile(r"https?://\S+"), re.compile(r"([\\*_~`|])")
+
+
+def escape_markdown(text: str) -> str:
+    parts, urls = _URL_RE.split(text), _URL_RE.findall(text)
+    out = [_MD_RE.sub(r"\\\1", parts[0])]
+    for u, tail in zip(urls, parts[1:], strict=True):
+        out.extend((u, _MD_RE.sub(r"\\\1", tail)))
+    return "".join(out)
+
+
+def truncate(text: str, limit: int, suffix: str = "…") -> str:
+    return text if not text or len(text) <= limit else text[: max(0, limit - len(suffix))] + suffix
 
 
 @dataclass(slots=True)
@@ -35,276 +36,134 @@ class RenderedMessage:
     view: discord.ui.View | None = None
 
 
-def _format_header_notice(
-    tweet: Tweet,
-    *,
-    mention: str = "",
-    msg_template: str | None = None,
-) -> str | None:
-    if not mention and not msg_template:
-        return None
-    verb = _VERBS.get(tweet.kind, "posted")
-    template = msg_template or "{mention}**@{username}** {verb}"
-    return template.format(
-        mention=mention,
-        author=f"@{tweet.author.username}",
-        username=tweet.author.username,
-        action=tweet.kind,
-        verb=verb,
-        url=tweet.canonical_url,
-    ).strip()
-
-
 def _format_media_summary(media: Media) -> str:
-    """Format media counts like `2 Videos · 3 Images · 1 GIF`."""
-    parts: list[str] = []
-    videos = media.video_count
-    photos = media.photo_count
-    gifs = media.gif_count
-
-    if not (videos or photos or gifs) and media.urls:
+    v, p, g = media.video_count, media.photo_count, media.gif_count
+    if not (v or p or g) and media.urls:
         if media.type == "video":
-            videos = len(media.urls)
+            v = len(media.urls)
         elif media.type == "animated_gif":
-            gifs = len(media.urls)
+            g = len(media.urls)
         else:
-            photos = len(media.urls)
-
-    if videos:
-        parts.append(f"{videos} {'Video' if videos == 1 else 'Videos'}")
-    if photos:
-        parts.append(f"{photos} {'Image' if photos == 1 else 'Images'}")
-    if gifs:
-        parts.append(f"{gifs} {'GIF' if gifs == 1 else 'GIFs'}")
-    return " · ".join(parts)
-
-
-def _merge_media_counts(*medias: Media) -> Media:
-    return Media(
-        photo_count=sum(m.photo_count for m in medias),
-        video_count=sum(m.video_count for m in medias),
-        gif_count=sum(m.gif_count for m in medias),
-        urls=[u for m in medias for u in m.urls],
-        type=next((m.type for m in medias if m.type), None),
+            p = len(media.urls)
+    return " · ".join(
+        f"{n} {s if n == 1 else pl}"
+        for n, s, pl in ((v, "Video", "Videos"), (p, "Image", "Images"), (g, "GIF", "GIFs"))
+        if n
     )
 
 
-def _set_embed_author(embed: discord.Embed, user: User) -> None:
-    embed.set_author(
-        name=f"{user.name} (@{user.username})",
-        url=f"https://x.com/{user.username}",
-        icon_url=user.avatar_url,
-    )
+def _make_card(user: User, desc: str | None, color: int) -> discord.Embed:
+    e = discord.Embed(description=desc, color=color)
+    e.set_author(name=f"{user.name} (@{user.username})", url=f"https://x.com/{user.username}", icon_url=user.avatar_url)
+    return e
 
 
-def _attach_media(
-    embeds: list[discord.Embed],
-    card: discord.Embed,
-    media: Media,
-    *,
-    grid_url: str,
-    color: int,
-) -> None:
-    """Attach thumbnail/photos to `card`, adding sibling embeds for 2x2 grids."""
-    images = media.urls[:_MAX_GRID_IMAGES]
-    if not images:
+def _attach_media(embeds: list[discord.Embed], card: discord.Embed, media: Media, grid_url: str, color: int) -> None:
+    imgs = media.urls[:4]
+    if not imgs:
         return
-    card.set_image(url=images[0])
-    if len(images) > 1:
+    card.set_image(url=imgs[0])
+    if len(imgs) > 1:
         card.url = grid_url
-        for extra_url in images[1:]:
-            sibling = discord.Embed(url=grid_url, color=color)
-            sibling.set_image(url=extra_url)
-            embeds.append(sibling)
-
-
-def _collect_video_links(tweet: Tweet) -> list[str]:
-    links: list[str] = []
-    for media in (tweet.media, tweet.quoted_media):
-        if media.video_urls:
-            links.extend(media.video_urls)
-        elif media.video_url and media.type in ("video", "animated_gif"):
-            links.append(media.video_url)
-    return links[:_MAX_GRID_IMAGES]
+        for u in imgs[1:]:
+            sib = discord.Embed(url=grid_url, color=color)
+            sib.set_image(url=u)
+            embeds.append(sib)
 
 
 def _build_link_view(tweet: Tweet) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            label="View on X",
-            style=discord.ButtonStyle.link,
-            url=tweet.canonical_url,
-        )
-    )
-    video_links = _collect_video_links(tweet)
-    if len(video_links) == 1:
-        view.add_item(
-            discord.ui.Button(
-                label="Watch video",
-                style=discord.ButtonStyle.link,
-                url=video_links[0],
-            )
-        )
-    elif len(video_links) > 1:
-        for idx, vurl in enumerate(video_links, start=1):
-            view.add_item(
-                discord.ui.Button(
-                    label=f"Video {idx}",
-                    style=discord.ButtonStyle.link,
-                    url=vurl,
-                )
-            )
+    links: list[tuple[str, str]] = [("View on X", tweet.canonical_url)]
+    vlinks = [
+        u
+        for m in (tweet.media, tweet.quoted_media)
+        for u in (m.video_urls or ([m.video_url] if m.video_url and m.type in ("video", "animated_gif") else []))
+    ][:4]
+    if len(vlinks) == 1:
+        links.append(("Watch video", vlinks[0]))
+    else:
+        links.extend((f"Video {i}", u) for i, u in enumerate(vlinks, 1))
     if tweet.quoted_url:
-        view.add_item(
-            discord.ui.Button(
-                label="Quoted post",
-                style=discord.ButtonStyle.link,
-                url=tweet.quoted_url,
-            )
-        )
+        links.append(("Quoted post", tweet.quoted_url))
+    for label, url in links:
+        view.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle.link, url=url))
     return view
 
 
-def _append_subtext(embed: discord.Embed, label: str) -> None:
-    """Append muted small grey subtext (`-# ...`) as the last line of an embed."""
-    sub = f"-# {label}"
-    embed.description = f"{embed.description}\n\n{sub}" if embed.description else sub
-
-
 def render_embeds(tweet: Tweet) -> list[discord.Embed]:
-    """Build native Discord embeds (single card for posts, dual-card for RT/Quote)."""
     color = _COLORS.get(tweet.kind, 0x1D9BF0)
-    embeds: list[discord.Embed] = []
-    counted_medias: list[Media] = []
+    embeds, medias = [], []
+    body = truncate(escape_markdown(tweet.text), 4000) if tweet.text else None
 
     if tweet.is_retweet and tweet.retweeted_author is not None:
-        # Card 1: compact header card for the tracked account with muted Retweeted label
-        header_card = discord.Embed(description="-# Retweeted", color=color)
-        _set_embed_author(header_card, tweet.author)
-        embeds.append(header_card)
-
-        # Card 2: nested card for the retweeted original post
-        rt_desc = truncate(escape_markdown(tweet.text), 4000) if tweet.text else None
-        rt_card = discord.Embed(description=rt_desc, color=_NESTED_COLOR)
-        _set_embed_author(rt_card, tweet.retweeted_author)
-        embeds.append(rt_card)
-        _attach_media(
-            embeds,
-            rt_card,
-            tweet.media,
-            grid_url=tweet.canonical_url,
-            color=_NESTED_COLOR,
-        )
-        if tweet.media.has_any:
-            counted_medias.append(tweet.media)
-        parent_card = rt_card
-        footer_card = rt_card
+        embeds.append(_make_card(tweet.author, "-# Retweeted", color))
+        card = _make_card(tweet.retweeted_author, body, _NESTED_COLOR)
+        embeds.append(card)
+        _attach_media(embeds, card, tweet.media, tweet.canonical_url, _NESTED_COLOR)
     else:
-        # Card 1: tracked account's original post or quote commentary
-        main_desc = truncate(escape_markdown(tweet.text), 4000) if tweet.text else None
-        main_card = discord.Embed(description=main_desc, color=color)
-        _set_embed_author(main_card, tweet.author)
-        embeds.append(main_card)
-        _attach_media(
-            embeds,
-            main_card,
-            tweet.media,
-            grid_url=tweet.url,
-            color=color,
-        )
-        if tweet.media.has_any:
-            counted_medias.append(tweet.media)
-        parent_card = main_card
-        footer_card = main_card
+        card = _make_card(tweet.author, body, color)
+        embeds.append(card)
+        _attach_media(embeds, card, tweet.media, tweet.url, color)
 
-    # Nested Quote card (works for both Quote and Retweet-of-Quote)
+    if tweet.media.has_any:
+        medias.append(tweet.media)
+    footer_card = card
+
     if tweet.quoted_author and (tweet.quoted_text or tweet.quoted_url):
-        _append_subtext(parent_card, "Quoted")
-        q_desc = (
-            truncate(escape_markdown(tweet.quoted_text), 4096)
-            if tweet.quoted_text
-            else None
-        )
-        q_card = discord.Embed(description=q_desc, color=_NESTED_COLOR)
-        _set_embed_author(q_card, tweet.quoted_author)
+        card.description = f"{card.description}\n\n-# Quoted" if card.description else "-# Quoted"
+        q_desc = truncate(escape_markdown(tweet.quoted_text), 4096) if tweet.quoted_text else None
+        q_card = _make_card(tweet.quoted_author, q_desc, _NESTED_COLOR)
         embeds.append(q_card)
-        _attach_media(
-            embeds,
-            q_card,
-            tweet.quoted_media,
-            grid_url=tweet.quoted_url or f"{tweet.canonical_url}#quote",
-            color=_NESTED_COLOR,
-        )
+        _attach_media(embeds, q_card, tweet.quoted_media, tweet.quoted_url or f"{tweet.canonical_url}#quote", _NESTED_COLOR)
         if tweet.quoted_media.has_any:
-            counted_medias.append(tweet.quoted_media)
+            medias.append(tweet.quoted_media)
         footer_card = q_card
 
-    # Footer metadata + native localized timestamp on the bottom card
-    meta_parts: list[str] = [_KIND_LABELS.get(tweet.kind, "Post")]
-    if counted_medias:
-        summary = _format_media_summary(_merge_media_counts(*counted_medias))
-        if summary:
-            meta_parts.append(summary)
-    footer_card.set_footer(text="\u2002|\u2002".join(meta_parts))
+    meta = [_KIND_LABELS.get(tweet.kind, "Post")]
+    if medias:
+        merged = Media(
+            type=next((m.type for m in medias if m.type), None),
+            urls=[u for m in medias for u in m.urls],
+            photo_count=sum(m.photo_count for m in medias),
+            video_count=sum(m.video_count for m in medias),
+            gif_count=sum(m.gif_count for m in medias),
+        )
+        if summary := _format_media_summary(merged):
+            meta.append(summary)
+    footer_card.set_footer(text="\u2002|\u2002".join(meta))
     footer_card.timestamp = discord.utils.parse_time(tweet.created_on)
-
     return embeds
 
 
-def render_message(
-    tweet: Tweet,
-    *,
-    mention: str = "",
-    msg_template: str | None = None,
-) -> RenderedMessage:
-    """Build a full Discord payload (optional notice, embeds, and link buttons)."""
-    return RenderedMessage(
-        content=_format_header_notice(
-            tweet, mention=mention, msg_template=msg_template
-        ),
-        embeds=render_embeds(tweet),
-        view=_build_link_view(tweet),
-    )
+def render_message(tweet: Tweet, *, mention: str = "", msg_template: str | None = None) -> RenderedMessage:
+    content = None
+    if mention or msg_template:
+        tpl = msg_template or "{mention}**@{username}** {verb}"
+        content = tpl.format(
+            mention=mention, author=f"@{tweet.author.username}", username=tweet.author.username,
+            action=tweet.kind, verb=_VERBS.get(tweet.kind, "posted"), url=tweet.canonical_url,
+        ).strip()
+    return RenderedMessage(content=content, embeds=render_embeds(tweet), view=_build_link_view(tweet))
 
 
 def render_subscriptions(
-    subs: list[Subscription],
-    *,
-    channel_label: str | None = None,
-    account_labels: dict[str, str] | None = None,
+    subs: list[Subscription], *, channel_label: str | None = None, account_labels: dict[str, str] | None = None
 ) -> discord.Embed:
-    """Render a channel's subscriptions as a clean Discord Embed."""
     labels = account_labels or {}
     if not subs:
-        embed = discord.Embed(
-            title="Tracked Accounts",
-            description="No accounts are tracked in this channel yet.",
-            color=_NESTED_COLOR,
-        )
+        e = discord.Embed(title="Tracked Accounts", description="No accounts are tracked in this channel yet.", color=_NESTED_COLOR)
         if channel_label:
-            embed.set_footer(text=channel_label)
-        return embed
-
-    blocks: list[str] = []
+            e.set_footer(text=channel_label)
+        return e
+    blocks = []
     for s in subs:
-        handle_link = f"**[@{s.target}](https://x.com/{s.target})**"
-        acct = labels.get(s.account_name, s.account_name)
-        meta: list[str] = [f"Account: {acct}"]
-        post_type = str(s.dest.get("type") or "all")
-        meta.append(f"Type: {post_type}")
-        if s.dest.get("role_id"):
-            meta.append(f"Mention: <@&{s.dest['role_id']}>")
+        meta = [f"Account: {labels.get(s.account_name, s.account_name)}", f"Type: {s.dest.get('type') or 'all'}"]
+        if rid := s.dest.get("role_id"):
+            meta.append(f"Mention: <@&{rid}>")
         if not s.enabled:
             meta.append("Disabled")
-        blocks.append(f"{handle_link}\n-# " + " · ".join(meta))
-
-    embed = discord.Embed(
-        title="Tracked Accounts",
-        description=truncate("\n\n".join(blocks), 4096),
-        color=_COLORS["tweet"],
-    )
-    count_label = f"{len(subs)} {'subscription' if len(subs) == 1 else 'subscriptions'}"
-    footer = f"{channel_label}\u2002|\u2002{count_label}" if channel_label else count_label
-    embed.set_footer(text=footer)
-    return embed
+        blocks.append(f"**[@{s.target}](https://x.com/{s.target})**\n-# " + " · ".join(meta))
+    e = discord.Embed(title="Tracked Accounts", description=truncate("\n\n".join(blocks), 4096), color=_COLORS["tweet"])
+    cnt = f"{len(subs)} {'subscription' if len(subs) == 1 else 'subscriptions'}"
+    e.set_footer(text=f"{channel_label}\u2002|\u2002{cnt}" if channel_label else cnt)
+    return e

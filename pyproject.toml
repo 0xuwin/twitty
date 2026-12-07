@@ -6,7 +6,6 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "typer>=0.20",
-    "aiosqlite>=0.21",
     "tweety-ns>=0.10",
     "discord.py>=2.6",
     "socksio>=1.0.0",

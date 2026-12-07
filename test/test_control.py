@@ -8,15 +8,19 @@ from pathlib import Path
 
 import pytest
 
-from twitty.core.events import EventBus, NewTweets
-from twitty.core.runtime.control import ControlServer, send_control
-from twitty.core.runtime.registry import MAX_CONSECUTIVE_FAILURES, Registry
-from twitty.core.runtime.supervisor import Supervisor
+from twitty.engine import EventBus, NewTweets
+from twitty.runtime import (
+    MAX_CONSECUTIVE_FAILURES,
+    ControlServer,
+    Registry,
+    Supervisor,
+    send_control,
+    send_control_sync,
+)
 
 
 @pytest.fixture
 def sock_dir():
-    # Keep AF_UNIX path short: pytest tmp dirs can exceed macOS's 104-byte limit.
     with tempfile.TemporaryDirectory(prefix="tw_", dir="/tmp") as d:
         yield Path(d)
 
@@ -36,14 +40,9 @@ class TestControlSocket:
         try:
             assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600
             assert await send_control(sock, "ping", {}) == {"ok": True, "pong": True}
-            assert await send_control(sock, "echo", {"x": 1}) == {
-                "ok": True,
-                "got": {"x": 1},
-            }
-            resp = await send_control(sock, "nope", {})
-            assert resp["ok"] is False
-            resp = await send_control(sock, "boom", {})
-            assert resp["ok"] is False
+            assert await send_control(sock, "echo", {"x": 1}) == {"ok": True, "got": {"x": 1}}
+            assert (await send_control(sock, "nope", {}))["ok"] is False
+            assert (await send_control(sock, "boom", {}))["ok"] is False
         finally:
             await server.stop()
         assert not sock.exists()
@@ -63,8 +62,8 @@ class TestControlSocket:
         finally:
             await server.stop()
 
-    async def test_unreachable_returns_none(self, sock_dir: Path):
-        assert await send_control(sock_dir / "missing.sock", "ping", {}) is None
+    def test_unreachable_returns_none(self, sock_dir: Path):
+        assert send_control_sync(sock_dir / "missing.sock", "ping", {}) is None
 
 
 class TestEventBus:
@@ -105,9 +104,7 @@ class TestEventBus:
 
 class _DummyService:
     def __init__(self, name: str, *, fail: bool = False):
-        self.name = name
-        self.fail = fail
-        self.stopped = False
+        self.name, self.fail, self.stopped = name, fail, False
 
     async def start(self) -> None:
         if self.fail:
@@ -145,27 +142,24 @@ class TestRegistryAndLock:
         await reg.start("bad")
         await asyncio.sleep(0.01)
 
-        # First observation schedules backoff instead of restarting immediately
         assert reg.check_and_restart() == []
-        assert reg._failures["bad"] == 1
-        assert "bad" in reg._next_retry
+        entry = reg._entries["bad"]
+        assert entry.failures == 1
+        assert entry.next_retry is not None
 
-        # Exceeding max consecutive failures removes task from auto-restart
-        reg._failures["bad"] = MAX_CONSECUTIVE_FAILURES
-        reg._next_retry.pop("bad")
+        entry.failures = MAX_CONSECUTIVE_FAILURES
+        entry.next_retry = None
         assert reg.check_and_restart() == []
-        assert "bad" not in reg._tasks
+        assert entry.task is None
         await reg.stop_all()
 
     def test_supervisor_single_instance_lock(self, tmp_path: Path):
-        sup1 = Supervisor(data_dir=tmp_path)
-        sup2 = Supervisor(data_dir=tmp_path)
+        sup1, sup2 = Supervisor(data_dir=tmp_path), Supervisor(data_dir=tmp_path)
         sup1._acquire_lock()
         try:
             with pytest.raises(RuntimeError, match="already running"):
                 sup2._acquire_lock()
         finally:
             sup1._release_lock()
-        # Lock can be acquired cleanly after release
         sup2._acquire_lock()
         sup2._release_lock()

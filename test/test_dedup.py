@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from twitty.core.dedup import Deduplicator
-from twitty.core.tweety.models import Tweet, User
+from twitty.engine import Deduplicator
+from twitty.twitter import Tweet, User
 
 
 def make_tweet(tid: str, when: str, username: str = "alice") -> Tweet:
@@ -22,10 +22,7 @@ T2 = "2026-01-01T02:00:00+00:00"
 class TestDedup:
     def test_fresh_tweets_sorted_chronologically(self):
         d = Deduplicator()
-        out = d.filter_new(
-            [make_tweet("2", T2), make_tweet("1", T0), make_tweet("3", T1)],
-            watermark=None,
-        )
+        out = d.filter_new([make_tweet("2", T2), make_tweet("1", T0), make_tweet("3", T1)], watermark=None)
         assert [t.id for t in out] == ["1", "3", "2"]
 
     def test_mixed_fractional_and_tz_timestamps_sorted(self):
@@ -38,10 +35,7 @@ class TestDedup:
 
     def test_watermark_filters_old_and_equal(self):
         d = Deduplicator()
-        out = d.filter_new(
-            [make_tweet("1", T0), make_tweet("2", T1), make_tweet("3", T2)],
-            watermark=T1,
-        )
+        out = d.filter_new([make_tweet("1", T0), make_tweet("2", T1), make_tweet("3", T2)], watermark=T1)
         assert [t.id for t in out] == ["3"]
 
     def test_seen_ids_not_reemitted(self):
@@ -53,7 +47,5 @@ class TestDedup:
         d = Deduplicator(seen_window=2)
         d.filter_new([make_tweet("1", T0), make_tweet("2", T1)], watermark=None)
         d.filter_new([make_tweet("3", T2)], watermark=None)
-        # "2" is still within the 2-item window, while "1" has been evicted
         assert d.filter_new([make_tweet("2", T1)], watermark=None) == []
-        out = d.filter_new([make_tweet("1", T0)], watermark=None)
-        assert [t.id for t in out] == ["1"]
+        assert [t.id for t in d.filter_new([make_tweet("1", T0)], watermark=None)] == ["1"]

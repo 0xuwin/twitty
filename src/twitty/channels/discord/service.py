@@ -1,69 +1,157 @@
-"""Discord subservice: delivery sink + slash commands for subscription management."""
+"""Discord subservice: access control, slash commands, and concurrent per-channel delivery."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+from collections import defaultdict
+from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
 
-from ...core.api import Core
-from ...core.events import NewTweets
-from ...utils.log import setup_logger
-from .commands import AccessPolicy, setup_commands
-from .render import render_message
+from ...engine import Core, NewTweets, setup_logger
+from .render import RenderedMessage, render_message, render_subscriptions
 
 log = setup_logger("twitty.channel.discord")
+_CMD_TIMEOUT = 25.0
+_MAX_DELIVERY_CONCURRENCY = 16
+
+
+def _ids(values) -> set[str]:
+    return {str(v).strip() for v in (values or ()) if str(v).strip()}
+
+
+@dataclass(slots=True)
+class AccessPolicy:
+    allowed_users: set[str] = field(default_factory=set)
+    allowed_guilds: set[str] = field(default_factory=set)
+    allowed_channels: set[str] = field(default_factory=set)
+    owner_ids: set[str] = field(default_factory=set)
+
+    @classmethod
+    def from_config(cls, config: dict) -> AccessPolicy:
+        return cls(_ids(config.get("allowed_users")), _ids(config.get("allowed_guilds")), _ids(config.get("allowed_channels")))
+
+    def can_deliver(self, *, guild_id: int | str | None, channel_id: int | str | None) -> bool:
+        return (not self.allowed_guilds or str(guild_id or "") in self.allowed_guilds) and (
+            not self.allowed_channels or str(channel_id or "") in self.allowed_channels
+        )
+
+    def can_manage(self, *, user_id: int | str | None, guild_id: int | str | None, channel_id: int | str | None) -> bool:
+        return self.can_deliver(guild_id=guild_id, channel_id=channel_id) and str(user_id or "") in (self.owner_ids | self.allowed_users)
+
+
+def setup_commands(tree: app_commands.CommandTree, core: Core, instance_name: str, policy: AccessPolicy | None = None) -> None:
+    access = policy or AccessPolicy()
+    group = app_commands.Group(
+        name="twitty", description="twitty notification management", default_permissions=discord.Permissions(administrator=True)
+    )
+
+    async def _guard(itn: discord.Interaction) -> bool:
+        if access.can_manage(user_id=itn.user.id, guild_id=itn.guild_id, channel_id=itn.channel_id):
+            return True
+        await itn.response.send_message("Not authorized to manage twitty in this channel.", ephemeral=True)
+        return False
+
+    @group.command(name="add", description="Track a Twitter/X user in this channel")
+    @app_commands.choices(type=[app_commands.Choice(name=k, value=k) for k in ("all", "tweets", "retweets", "quotes")])
+    async def cmd_add(
+        itn: discord.Interaction, username: str, role: discord.Role | None = None,
+        type: app_commands.Choice[str] | None = None, account: str | None = None,
+    ) -> None:
+        if not await _guard(itn):
+            return
+        await itn.response.defer(ephemeral=True)
+        clean = username.strip().lstrip("@")
+        dest = {"channel_id": str(itn.channel_id)}
+        if role:
+            dest["role_id"] = str(role.id)
+        if type:
+            dest["type"] = type.value
+        try:
+            acct = account.strip() if account else core.default_account()
+            await asyncio.wait_for(
+                core.add_subscription(target=clean, account_name=acct, channel_name=instance_name, dest=dest),
+                timeout=_CMD_TIMEOUT,
+            )
+            log.info("added subscription @%s -> channel %s via '%s'", clean, itn.channel_id, acct)
+            await itn.followup.send(f"Tracking [@{clean}](https://x.com/{clean}) in this channel (Account: {core.account_label(acct)}).", ephemeral=True)
+        except TimeoutError:
+            await itn.followup.send(f"Timed out while adding @{clean} (X API took too long). Please retry.", ephemeral=True)
+        except Exception as e:
+            log.exception("add notifier failed")
+            await itn.followup.send(f"Failed to add subscription: {e}", ephemeral=True)
+
+    @group.command(name="remove", description="Stop tracking a Twitter/X user in this channel")
+    async def cmd_remove(itn: discord.Interaction, username: str) -> None:
+        if not await _guard(itn):
+            return
+        await itn.response.defer(ephemeral=True)
+        clean = username.strip().lstrip("@")
+        try:
+            removed = await asyncio.wait_for(
+                core.remove_subscription(target=clean, channel_name=instance_name, channel_id=str(itn.channel_id)),
+                timeout=_CMD_TIMEOUT,
+            )
+        except TimeoutError:
+            await itn.followup.send(f"Timed out while removing @{clean}. Please retry.", ephemeral=True)
+            return
+        if removed:
+            log.info("removed subscription @%s from channel %s", clean, itn.channel_id)
+        await itn.followup.send(
+            f"Stopped tracking [@{clean}](https://x.com/{clean}) in this channel." if removed else f"No subscription found for @{clean} in this channel.",
+            ephemeral=True,
+        )
+
+    @group.command(name="list", description="List subscriptions for this channel")
+    async def cmd_list(itn: discord.Interaction) -> None:
+        if not await _guard(itn):
+            return
+        await itn.response.defer(ephemeral=True)
+        subs = [s for s in core.list_subscriptions(channel_name=instance_name) if s.dest.get("channel_id") == str(itn.channel_id)]
+        ch_name = getattr(itn.channel, "name", None)
+        embed = render_subscriptions(
+            subs,
+            channel_label=f"#{ch_name}" if ch_name else None,
+            account_labels={s.account_name: core.account_label(s.account_name) for s in subs},
+        )
+        await itn.followup.send(embed=embed, ephemeral=True)
+
+    @tree.error
+    async def on_err(itn: discord.Interaction, error: app_commands.AppCommandError) -> None:
+        log.exception("discord app command failed: %s", error)
+        if not itn.response.is_done():
+            await itn.response.send_message(f"Command failed: {error}", ephemeral=True)
+
+    tree.add_command(group)
 
 
 class DiscordSubservice:
     def __init__(self, name: str, core: Core, config: dict):
-        self.name = name  # instance name from db, e.g. "discord-main"
-        self.core = core
-        self.config = config
+        self.name, self.core, self.config = name, core, config
         self._policy = AccessPolicy.from_config(config)
         self._bot: discord.Client | None = None
-        self._tree: app_commands.CommandTree | None = None
         self._task: asyncio.Task | None = None
         self._unsub = None
         self._ready = asyncio.Event()
-
-    def _resolve_proxy(self) -> str | None:
-        return (
-            self.config.get("proxy")
-            or os.environ.get("HTTPS_PROXY")
-            or os.environ.get("https_proxy")
-            or os.environ.get("HTTP_PROXY")
-            or os.environ.get("http_proxy")
-        )
+        self._sem = asyncio.Semaphore(_MAX_DELIVERY_CONCURRENCY)
 
     async def start(self) -> None:
         token = self.config.get("token")
         if not token:
-            raise RuntimeError(
-                f"discord channel '{self.name}' missing config key 'token'"
-            )
-
+            raise RuntimeError(f"discord channel '{self.name}' missing config key 'token'")
+        proxy = next((v for v in (self.config.get("proxy"), *(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))) if v), None)
         self._ready = asyncio.Event()
-        intents = discord.Intents(guilds=True, messages=True)
-        proxy = self._resolve_proxy()
-        bot = discord.Client(intents=intents, proxy=proxy)
+        bot = discord.Client(intents=discord.Intents(guilds=True, messages=True), proxy=proxy)
         tree = app_commands.CommandTree(bot)
-
         setup_commands(tree, self.core, self.name, policy=self._policy)
 
         @bot.event
         async def on_ready() -> None:
-            assert tree is not None
             try:
-                app_info = await bot.application_info()
-                owners: set[str] = set()
-                if app_info.team is not None:
-                    owners.update(str(m.id) for m in app_info.team.members)
-                elif app_info.owner is not None:
-                    owners.add(str(app_info.owner.id))
-                self._policy.owner_ids = owners
+                info = await bot.application_info()
+                self._policy.owner_ids = {str(m.id) for m in info.team.members} if info.team else ({str(info.owner.id)} if info.owner else set())
             except Exception:
                 log.exception("failed to fetch discord application owner")
             await tree.sync()
@@ -71,31 +159,18 @@ class DiscordSubservice:
             self._ready.set()
 
         self._bot = bot
-        self._tree = tree
         self._unsub = self.core.events.subscribe(NewTweets, self._on_new_tweets)
-
         self._task = asyncio.create_task(bot.start(token), name=f"discord:{self.name}")
         ready_wait = asyncio.create_task(self._ready.wait())
-
         try:
-            done, pending = await asyncio.wait(
-                {ready_wait, self._task},
-                timeout=60,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for p in pending:
-                if p is ready_wait:
-                    p.cancel()
+            done, _ = await asyncio.wait({ready_wait, self._task}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
+            if not ready_wait.done():
+                ready_wait.cancel()
             if self._task in done:
                 exc = self._task.exception() if not self._task.cancelled() else None
-                raise RuntimeError(
-                    f"discord channel '{self.name}' exited before ready: {exc}"
-                ) from exc
+                raise RuntimeError(f"discord channel '{self.name}' exited before ready: {exc}") from exc
             if ready_wait not in done:
-                raise RuntimeError(
-                    f"discord channel '{self.name}' failed to login within 60s"
-                )
-
+                raise RuntimeError(f"discord channel '{self.name}' failed to login within 60s")
             await self._task
         finally:
             if not ready_wait.done():
@@ -106,108 +181,78 @@ class DiscordSubservice:
         if self._unsub:
             self._unsub()
             self._unsub = None
-        task = self._task
-        self._task = None
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError, Exception:
-                pass
-        bot = self._bot
-        self._bot = None
-        if bot and not bot.is_closed():
-            await bot.close()
-            log.info("discord channel '%s' stopped", self.name)
+        if task := self._task:
+            self._task = None
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError, Exception:
+                    pass
+        if bot := self._bot:
+            self._bot = None
+            if not bot.is_closed():
+                await bot.close()
+                log.info("discord channel '%s' stopped", self.name)
 
     async def status(self) -> dict:
         return {
-            "name": self.name,
-            "kind": "discord",
+            "name": self.name, "kind": "discord",
             "running": bool(self._bot and not self._bot.is_closed()),
             "user": str(self._bot.user) if self._bot and self._bot.user else None,
         }
 
-    # --- event handling ---
-
-    @staticmethod
-    def _matches_kind(sub, tweet) -> bool:
-        kind_filter = str(
-            sub.dest.get("type", "all")
-        )  # all | tweets | retweets | quotes
-        return kind_filter == "all" or tweet.kind == kind_filter.rstrip("s")
-
     async def _resolve_channel(self, channel_id: str):
         assert self._bot is not None
-        cid = int(channel_id)
-        channel = self._bot.get_channel(cid)
-        if channel is not None:
-            return channel
+        if ch := self._bot.get_channel(int(channel_id)):
+            return ch
         try:
-            return await self._bot.fetch_channel(cid)
+            return await self._bot.fetch_channel(int(channel_id))
         except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
             log.warning("discord channel %s unavailable: %s", channel_id, e)
             return None
 
     async def _on_new_tweets(self, event: NewTweets) -> None:
-        subs = [
-            s
-            for s in await self.core.list_subscriptions(
-                channel_name=self.name, enabled_only=True
-            )
-            if s.target == event.target.lower()
-            and s.account_name == event.account_name
-        ]
-        if not subs or not self._bot:
+        if not self._bot:
+            return
+        by_channel: dict[str, list[tuple]] = defaultdict(list)
+        for s in self.core.list_subscriptions(channel_name=self.name, enabled_only=True):
+            if s.target != event.target.lower() or s.account_name != event.account_name:
+                continue
+            if not (cid := s.dest.get("channel_id")):
+                continue
+            kf = str(s.dest.get("type", "all"))
+            if matched := [t for t in event.tweets if kf == "all" or t.kind == kf.rstrip("s")]:
+                by_channel[str(cid)].append((s, matched))
+        if not by_channel:
             return
 
-        for tweet in event.tweets:
-            for sub in subs:
-                if self._matches_kind(sub, tweet):
-                    await self._deliver(sub, tweet)
+        cache: dict[tuple[str, str, str | None], RenderedMessage] = {}
 
-    async def _deliver(self, sub, tweet) -> None:
-        channel_id = sub.dest.get("channel_id")
-        if not channel_id:
-            log.warning("subscription %d has no dest channel_id, skip", sub.id)
-            return
-        channel = await self._resolve_channel(str(channel_id))
-        if channel is None:
-            log.warning("discord channel %s not found (sub %d)", channel_id, sub.id)
-            return
-        guild = getattr(channel, "guild", None)
-        guild_id = guild.id if guild is not None else None
-        if not self._policy.can_deliver(guild_id=guild_id, channel_id=channel_id):
-            log.warning(
-                "skipping delivery to disallowed discord channel %s (sub %d)",
-                channel_id,
-                sub.id,
-            )
-            return
+        async def _deliver_channel(cid: str, items: list[tuple]) -> None:
+            async with self._sem:
+                if (ch := await self._resolve_channel(cid)) is None:
+                    return
+                guild = getattr(ch, "guild", None)
+                if not self._policy.can_deliver(guild_id=guild.id if guild else None, channel_id=cid):
+                    log.warning("skipping delivery to disallowed discord channel %s", cid)
+                    return
+                for sub, tweets in items:
+                    rid = sub.dest.get("role_id")
+                    role = guild.get_role(int(rid)) if (rid and guild) else None
+                    mention, tpl = (f"{role.mention} " if role else ""), sub.dest.get("msg")
+                    for tw in tweets:
+                        key = (tw.id, mention, tpl)
+                        if (payload := cache.get(key)) is None:
+                            payload = cache[key] = render_message(tw, mention=mention, msg_template=tpl)
+                        for attempt in range(3):
+                            try:
+                                await ch.send(content=payload.content, embeds=payload.embeds, view=payload.view)
+                                break
+                            except (TimeoutError, discord.HTTPException) as e:
+                                log.warning("deliver to %s failed (%d/3): %s", cid, attempt + 1, e)
+                                await asyncio.sleep(2 * (attempt + 1))
+                        else:
+                            log.error("giving up delivering tweet %s to %s", tw.id, cid)
 
-        mention = ""
-        role_id = sub.dest.get("role_id")
-        if role_id and guild is not None:
-            role = guild.get_role(int(role_id))
-            mention = f"{role.mention} " if role else ""
-
-        payload = render_message(
-            tweet,
-            mention=mention,
-            msg_template=sub.dest.get("msg"),
-        )
-
-        for attempt in range(3):
-            try:
-                await channel.send(
-                    content=payload.content,
-                    embeds=payload.embeds,
-                    view=payload.view,
-                )
-                return
-            except (TimeoutError, discord.HTTPException) as e:
-                log.warning(
-                    "deliver to %s failed (%d/3): %s", channel_id, attempt + 1, e
-                )
-                await asyncio.sleep(2 * (attempt + 1))
-        log.error("giving up delivering tweet %s to %s", tweet.id, channel_id)
+        await asyncio.gather(*(_deliver_channel(c, it) for c, it in by_channel.items()), return_exceptions=True)

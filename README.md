@@ -39,11 +39,12 @@ State is stored under `~/.local/share/twitty/` (`twitty.db`, `ctl.sock`, `serve.
 
 ## Architecture
 
-- `cli.py` — Typer CLI with control-socket hot apply and offline DB fallback
-- `core/` — `Core` facade, account session pool (`accounts/`), `EventBus` (`events/`), two-level `Deduplicator`, `SubscriptionStore`, shared persistence helpers (`store.py`), plugin registry (`plugins.py`), `tweety-ns` wrapper & compatibility shims (`tweety/`), and daemon runtime (`runtime/`: `Supervisor`, `Registry`, `ControlServer`)
-- `sources/` — Polling feeds (`NotificationsFeed`) emitting `NewTweets`
-- `channels/` — Delivery subservice plugins (`discord/`: native Embed rendering, slash commands, delivery retries)
-- `db/` — Serialized single-writer SQLite (`aiosqlite`, WAL mode)
+- `cli.py` — Synchronous fast-path Typer CLI (Unix control socket hot-apply + direct SQLite fallback)
+- `db.py` — Single-connection WAL SQLite store (`sqlite3`) with atomic write-through subscription & watermark caches
+- `twitter.py` — Internal models, `tweety-ns` compatibility shims, async client, and concurrent per-account session pool
+- `engine.py` — `Core` facade, `EventBus`, O(1) `Deduplicator`, and `NotificationsFeed` poller with batched watermark commits
+- `runtime.py` — `Supervisor` (`serve.lock`), `ControlServer`, and `Registry` with exponential crash backoff
+- `channels/discord/` — Native Embed rendering, slash commands with `AccessPolicy`, and concurrent per-channel delivery
 
 ## Development
 
