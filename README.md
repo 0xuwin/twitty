@@ -48,12 +48,12 @@ State is stored under `~/.local/share/twitty/` (`twitty.db`, `ctl.sock`, `serve.
 
 ## Docker
 
-Build and run a lightweight non-root container pinned to the project version (`0.1.0`):
+Build and run a lightweight non-root container pinned to the project version (`0.1.1`):
 
 ```bash
 cp .env.example .env  # edit proxy or poll interval if needed
 docker compose build
-docker tag twitty:0.1.0 twitty:latest
+docker tag twitty:0.1.1 twitty:latest
 docker compose up -d
 
 # Hot-manage the running container via its Unix control socket

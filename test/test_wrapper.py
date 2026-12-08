@@ -111,6 +111,42 @@ class TestWrapperParsing:
         hydrated = await client.hydrate_long_tweet(tw)
         assert hydrated.text == full_body
 
+    def test_inline_status_link_mid_body_stays_post_and_keeps_link(self):
+        linked_raw = _raw_tweet(
+            "600", "https://t.co/art", author=_raw_user("2", "Bitkey", "Bitkey"),
+            urls=[SimpleNamespace(url="https://t.co/art", expanded_url="https://x.com/i/article/999")],
+        )
+        post_raw = _raw_tweet(
+            "601",
+            "Intro paragraph.\n\nhttps://t.co/link\n\nClosing paragraph.",
+            author=_raw_user("1", "CertiKAlert", "CertiK Alert"),
+            urls=[SimpleNamespace(url="https://t.co/link", expanded_url="https://x.com/Bitkey/status/600")],
+            raw={"is_quote_status": True, "quoted_status_id_str": "600"},
+        )
+        t = _parse_tweet(post_raw, by_id={"600": linked_raw, "601": post_raw})
+        assert t.kind == "tweet" and t.is_quote is False
+        assert t.quoted_author is None and t.quoted_url is None and t.quoted_text is None
+        assert t.text == "Intro paragraph.\n\nhttps://x.com/Bitkey/status/600\n\nClosing paragraph."
+
+    async def test_hydrate_long_tweet_expands_bare_x_article(self):
+        art_tw = _parse_tweet(
+            _raw_tweet(
+                "700",
+                "https://t.co/art",
+                urls=[SimpleNamespace(url="https://t.co/art", expanded_url="https://x.com/i/article/12345")],
+            )
+        )
+        assert art_tw.text == "https://x.com/i/article/12345"
+        client = object.__new__(TwitterClient)
+
+        async def fake_call(method: str, *args):
+            assert method == "tweet_detail" and args == ("700",)
+            return _raw_tweet("700", "Full X Article body content here.")
+
+        client.call = fake_call
+        hydrated = await client.hydrate_long_tweet(art_tw)
+        assert hydrated.text == "Full X Article body content here."
+
 
 class TestCompatOndemandExtraction:
     def test_legacy_and_two_map_webpack_formats(self):

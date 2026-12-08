@@ -14,6 +14,7 @@ from .db import Store, setup_logger, validate_name
 
 log = setup_logger("twitty.twitter")
 _TWITTER_HOST_RE = re.compile(r"^https?://twitter\.com/")
+_ARTICLE_URL_RE = re.compile(r"^https?://(?:x|twitter)\.com/i/article/\d+$")
 _CHUNK_ID_RE = re.compile(r"""(\d+):\s*["']ondemand\.s["']""")
 _XWEB_ENTRY_RE = re.compile(r"""https://abs\.twimg\.com/x-web/[^"'\s<>]+entry-client[^"'\s<>]+\.js""")
 _XWEB_TX_SYM_RE = re.compile(r"""getClientTransactionId:\([^)]*\)=>\s*([A-Za-z0-9_$]+)\(""")
@@ -254,6 +255,31 @@ def _clean_text(t, text: str, strip: list[str], quoted_url: str | None = None) -
     return text.strip()
 
 
+def _is_inline_status_link(src, raw_text: str, strip: list[str], q_url: str, q_id: str) -> bool:
+    """Return True when `q_url` is embedded mid-body as an inline link rather than a trailing quote."""
+    body = raw_text
+    for s in strip:
+        body = body.replace(s, "")
+    body = body.strip()
+    suffix = f"/status/{q_id}"
+    for u in getattr(src, "urls", None) or ():
+        short, exp = getattr(u, "url", None), getattr(u, "expanded_url", None)
+        if not (short and exp):
+            continue
+        norm = _norm_x(exp).rstrip("/")
+        if norm == q_url.rstrip("/") or norm.endswith(suffix):
+            pos = body.find(short)
+            if pos != -1 and body[pos + len(short) :].strip():
+                return True
+    return False
+
+
+def _needs_hydration(text: str | None) -> bool:
+    if not text:
+        return False
+    return (text.endswith("…") and len(text) >= 220) or bool(_ARTICLE_URL_RE.match(text.strip()))
+
+
 def _parse_tweet(t, *, by_id: dict[str, object] | None = None) -> Tweet:
     rt = getattr(t, "retweeted_tweet", None) or (by_id.get(str(rt_id)) if by_id and (rt_id := _raw(t, "retweeted_status_id_str")) else None)
     is_rt = bool(getattr(t, "is_retweet", False) or rt is not None or _raw(t, "retweeted_status_id_str"))
@@ -266,6 +292,7 @@ def _parse_tweet(t, *, by_id: dict[str, object] | None = None) -> Tweet:
             rt_author = rt_url = None
 
     src = rt if rt is not None else t
+    raw_body = getattr(src, "text", None) or getattr(src, "rawContent", "") or ""
     media, strip = _parse_media(src)
     q = getattr(t, "quoted_tweet", None) or getattr(t, "quote", None)
     if q is None and rt is not None:
@@ -278,17 +305,20 @@ def _parse_tweet(t, *, by_id: dict[str, object] | None = None) -> Tweet:
     if q is not None:
         try:
             q_author = _parse_user(q.author)
-            q_media, q_strip = _parse_media(q)
             q_url = _norm_x(getattr(q, "url", None) or f"https://x.com/{q_author.username}/status/{q.id}")
-            q_text = _clean_text(q, getattr(q, "text", None) or getattr(q, "rawContent", "") or "", q_strip)
+            if _is_inline_status_link(src, raw_body, strip, q_url, str(q.id)):
+                q, q_author, q_url = None, None, None
+            else:
+                q_media, q_strip = _parse_media(q)
+                q_text = _clean_text(q, getattr(q, "text", None) or getattr(q, "rawContent", "") or "", q_strip)
         except Exception:
-            q_author, q_text, q_url, q_media = None, None, None, Media()
+            q, q_author, q_text, q_url, q_media = None, None, None, None, Media()
 
     author = _parse_user(t.author)
     dt = (t.created_on if t.created_on.tzinfo else t.created_on.replace(tzinfo=UTC)).astimezone(UTC)
     return Tweet(
         str(t.id),
-        _clean_text(src, getattr(src, "text", None) or getattr(src, "rawContent", "") or "", strip, quoted_url=q_url),
+        _clean_text(src, raw_body, strip, quoted_url=q_url),
         author, dt.isoformat(),
         _norm_x(getattr(t, "url", None) or f"https://x.com/{author.username}/status/{t.id}"),
         is_rt, bool(q) and not is_rt, rt_author, rt_url, q_text, q_author, q_url, q_media, media, dt.timestamp(),
@@ -365,9 +395,9 @@ class TwitterClient:
         return out
 
     async def hydrate_long_tweet(self, tweet: Tweet) -> Tweet:
-        """Fetch full X Premium note_tweet text when globalObjects truncated it at ~280 chars."""
-        need_main = bool(tweet.text and tweet.text.endswith("…") and len(tweet.text) >= 220)
-        need_quote = bool(tweet.quoted_text and tweet.quoted_text.endswith("…") and len(tweet.quoted_text) >= 220)
+        """Fetch full X Premium note_tweet / X Article text when notifications only include a stub."""
+        need_main = _needs_hydration(tweet.text)
+        need_quote = _needs_hydration(tweet.quoted_text)
         if not (need_main or need_quote):
             return tweet
 
