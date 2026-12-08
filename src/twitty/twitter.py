@@ -3,23 +3,35 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .db import Store
+from .db import Store, setup_logger, validate_name
 
-log = logging.getLogger("twitty.twitter")
+log = setup_logger("twitty.twitter")
 _TWITTER_HOST_RE = re.compile(r"^https?://twitter\.com/")
 _CHUNK_ID_RE = re.compile(r"""(\d+):\s*["']ondemand\.s["']""")
 _XWEB_ENTRY_RE = re.compile(r"""https://abs\.twimg\.com/x-web/[^"'\s<>]+entry-client[^"'\s<>]+\.js""")
 _XWEB_TX_SYM_RE = re.compile(r"""getClientTransactionId:\([^)]*\)=>\s*([A-Za-z0-9_$]+)\(""")
 _XWEB_TX_IMP_RE = re.compile(r"""import\(["'`]\./([^"'`]+\.js)["'`]\)""")
 _ONDEMAND_TIMEOUT = 15.0
+_TX_CACHE_TTL = 600.0
+_TX_CACHE_MAX = 16
 _PATCHED = False
+_TX_ASSET_CACHE: dict[str, tuple[float, str]] = {}  # url -> (monotonic_ts, js_text)
+
+
+def _session_path(sessions_dir: Path, name: str) -> Path:
+    clean = validate_name(name, "account name")
+    base = sessions_dir.resolve()
+    p = (base / f"{clean}.tw_session").resolve()
+    if p.parent != base:
+        raise ValueError(f"invalid account session path for '{name}'")
+    return p
 
 
 class TwitterError(Exception):
@@ -98,27 +110,41 @@ def _ondemand_url(fh: str) -> str:
     return f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{fh}a.js"
 
 
+async def _cached_get_text(session, url: str) -> str:
+    now = time.monotonic()
+    if (hit := _TX_ASSET_CACHE.get(url)) and now - hit[0] < _TX_CACHE_TTL:
+        return hit[1]
+    r = await session.get(url, timeout=_ONDEMAND_TIMEOUT)
+    r.raise_for_status()
+    # Prune expired entries and cap cache size so rotating X bundle hashes cannot grow RAM unbounded.
+    for k in [k for k, (ts, _) in _TX_ASSET_CACHE.items() if now - ts >= _TX_CACHE_TTL]:
+        _TX_ASSET_CACHE.pop(k, None)
+    while len(_TX_ASSET_CACHE) >= _TX_CACHE_MAX:
+        oldest = min(_TX_ASSET_CACHE, key=lambda k: _TX_ASSET_CACHE[k][0])
+        _TX_ASSET_CACHE.pop(oldest, None)
+    _TX_ASSET_CACHE[url] = (now, r.text)
+    return r.text
+
+
 async def _fetch_xweb_tx_js(session, html: str) -> str | None:
     """Resolve transaction-id JS chunk from X's Vite-bundled x-web layout."""
     if not (m_entry := _XWEB_ENTRY_RE.search(html)):
         return None
     entry_url = m_entry.group(0)
     base = entry_url.rsplit("/", 1)[0]
-    entry_js = (await session.get(entry_url, timeout=_ONDEMAND_TIMEOUT)).text
+    entry_js = await _cached_get_text(session, entry_url)
     if not (m_sym := _XWEB_TX_SYM_RE.search(entry_js)):
         return None
     sym = re.escape(m_sym.group(1))
     m_imp = re.search(rf"""import\{{[^}}]*\bas\s+{sym}\b[^}}]*\}}from["']\./assets/([^"']+\.js)["']""", entry_js)
     if not m_imp:
         return None
-    mod_js = (await session.get(f"{base}/assets/{m_imp.group(1)}", timeout=_ONDEMAND_TIMEOUT)).text
+    mod_js = await _cached_get_text(session, f"{base}/assets/{m_imp.group(1)}")
     if (idx := mod_js.find("x-client-transaction-id")) <= 0:
         return None
     if not (m_tx := _XWEB_TX_IMP_RE.search(mod_js[max(0, idx - 1200) : idx])):
         return None
-    r = await session.get(f"{base}/assets/{m_tx.group(1)}", timeout=_ONDEMAND_TIMEOUT)
-    r.raise_for_status()
-    return r.text
+    return await _cached_get_text(session, f"{base}/assets/{m_tx.group(1)}")
 
 
 def apply_tweety_patches() -> None:
@@ -133,33 +159,40 @@ def apply_tweety_patches() -> None:
         resp = self.validate_response(home_page_html) or self.home_page_html
         js = getattr(resp, "_twitty_ondemand_js", None)
         if js is None and (fh := _extract_ondemand_hash(str(resp))):
-            r = httpx.get(_ondemand_url(fh), timeout=_ONDEMAND_TIMEOUT)
-            r.raise_for_status()
-            js = r.text
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                r = httpx.get(_ondemand_url(fh), timeout=_ONDEMAND_TIMEOUT)
+                r.raise_for_status()
+                js = r.text
+            else:
+                raise RuntimeError("ondemand JS was not prefetched asynchronously before get_indices()")
         nums = [int(m.group(2)) for m in _tx.INDICES_REGEX.finditer(str(js or ""))]
         if not nums:
             raise Exception("Couldn't get animation key indices")
         return nums[0], nums[1:]
 
     async def _init_local_api(self) -> None:
-        if not self._transaction:
-            if self._cookie:
-                self._session.cookies.update(self._cookie)
-            html = await self.get_home_html()
-            html_str = str(html)
-            if fh := _extract_ondemand_hash(html_str):
-                r = await self._session.get(_ondemand_url(fh), timeout=_ONDEMAND_TIMEOUT)
-                r.raise_for_status()
-                html._twitty_ondemand_js = r.text
-            elif xweb_js := await _fetch_xweb_tx_js(self._session, html_str):
-                html._twitty_ondemand_js = xweb_js
-            self._transaction = _tx.TransactionGenerator(html)
-        cookies = await self.remove_cookies()
-        try:
+        lock = getattr(self, "_twitty_init_lock", None)
+        if lock is None:
+            lock = self._twitty_init_lock = asyncio.Lock()
+        async with lock:
+            if not self._transaction:
+                if self._cookie:
+                    self._session.cookies.update(self._cookie)
+                html = await self.get_home_html()
+                html_str = str(html)
+                if fh := _extract_ondemand_hash(html_str):
+                    html._twitty_ondemand_js = await _cached_get_text(self._session, _ondemand_url(fh))
+                elif xweb_js := await _fetch_xweb_tx_js(self._session, html_str):
+                    html._twitty_ondemand_js = xweb_js
+                self._transaction = _tx.TransactionGenerator(html)
             if not self._guest_token:
-                self._guest_token = await self._get_guest_token()
-        finally:
-            self.cookies = cookies
+                cookies = await self.remove_cookies()
+                try:
+                    self._guest_token = await self._get_guest_token()
+                finally:
+                    self.cookies = cookies
 
     _tx.TransactionGenerator.get_indices = _get_indices
     _http.Request._init_local_api = _init_local_api
@@ -194,7 +227,10 @@ def _parse_media(t) -> tuple[Media, list[str]]:
     for m in items:
         mt = getattr(m, "type", "photo") or "photo"
         if mt in ("video", "animated_gif"):
-            setattr(media, "video_count" if mt == "video" else "gif_count", getattr(media, "video_count" if mt == "video" else "gif_count") + 1)
+            if mt == "video":
+                media.video_count += 1
+            else:
+                media.gif_count += 1
             first_vid = first_vid or mt
             mp4s = [s for s in (getattr(m, "streams", None) or ()) if getattr(s, "content_type", "") == "video/mp4" and getattr(s, "url", None)]
             if vu := (max(mp4s, key=lambda s: int(getattr(s, "bitrate", 0) or 0)).url if mp4s else getattr(m, "expanded_url", None)):
@@ -266,13 +302,13 @@ class TwitterClient:
         from tweety import TwitterAsync
 
         apply_tweety_patches()
-        self.name, self._token, self._ct0, self.connected = name, auth_token.strip(), ct0.strip(), False
+        self.name, self._token, self._ct0, self.connected = validate_name(name, "account name"), auth_token.strip(), ct0.strip(), False
         sessions_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(sessions_dir, 0o700)
         except OSError:
             pass
-        self._path = sessions_dir / f"{name}.tw_session"
+        self._path = _session_path(sessions_dir, self.name)
         self._app = TwitterAsync(str(self._path), timeout=10.0)
         self._app.request._retries = 3
 
@@ -300,6 +336,12 @@ class TwitterClient:
         me = getattr(self._app, "me", None) or getattr(self._app, "user", None)
         return getattr(me, "username", None) if me is not None else None
 
+    def reset_transaction(self) -> None:
+        """Invalidate cached transaction generator so the next request re-bootstraps X keys."""
+        _TX_ASSET_CACHE.clear()
+        if req := getattr(self._app, "request", None):
+            req._transaction = None
+
     async def call(self, method: str, *args):
         from tweety.exceptions import TwitterError as _TweetyErr
 
@@ -321,6 +363,36 @@ class TwitterClient:
             except Exception:
                 continue
         return out
+
+    async def hydrate_long_tweet(self, tweet: Tweet) -> Tweet:
+        """Fetch full X Premium note_tweet text when globalObjects truncated it at ~280 chars."""
+        need_main = bool(tweet.text and tweet.text.endswith("…") and len(tweet.text) >= 220)
+        need_quote = bool(tweet.quoted_text and tweet.quoted_text.endswith("…") and len(tweet.quoted_text) >= 220)
+        if not (need_main or need_quote):
+            return tweet
+
+        if need_main:
+            main_id = tweet.canonical_url.rstrip("/").rsplit("/", 1)[-1]
+            try:
+                full = _parse_tweet(await self.call("tweet_detail", main_id))
+                if len(full.text) > len(tweet.text):
+                    tweet.text = full.text
+                if full.quoted_text and len(full.quoted_text) > len(tweet.quoted_text or ""):
+                    tweet.quoted_text = full.quoted_text
+                    need_quote = False
+            except Exception:
+                log.debug("failed to hydrate long tweet %s", main_id)
+
+        if need_quote and tweet.quoted_url:
+            q_id = tweet.quoted_url.rstrip("/").rsplit("/", 1)[-1]
+            try:
+                q_full = _parse_tweet(await self.call("tweet_detail", q_id))
+                if len(q_full.text) > len(tweet.quoted_text or ""):
+                    tweet.quoted_text = q_full.text
+            except Exception:
+                log.debug("failed to hydrate long quoted tweet %s", q_id)
+
+        return tweet
 
 
 class AccountManager:
@@ -345,22 +417,37 @@ class AccountManager:
         return list(self._clients)
 
     async def connect_session(self, name: str, auth_token: str, ct0: str = "", *, replace: bool = False) -> TwitterClient:
-        async with self._locks.setdefault(name, asyncio.Lock()):
-            if replace:
-                self._clients.pop(name, None)
-                if (p := self.sessions_dir / f"{name}.tw_session").exists():
-                    p.unlink()
-            if name not in self._clients:
-                c = TwitterClient(name, auth_token, self.sessions_dir, ct0=ct0)
+        clean = validate_name(name, "account name")
+        async with self._locks.setdefault(clean, asyncio.Lock()):
+            if not replace and clean in self._clients:
+                return self._clients[clean]
+            self.sessions_dir.mkdir(parents=True, exist_ok=True)
+            sess_path = _session_path(self.sessions_dir, clean)
+            backup = sess_path.read_bytes() if (replace and sess_path.exists()) else None
+            if replace and sess_path.exists():
+                sess_path.unlink()
+            try:
+                c = TwitterClient(clean, auth_token, self.sessions_dir, ct0=ct0)
                 await c.connect()
-                self._clients[name] = c
-            return self._clients[name]
+            except Exception:
+                if backup is not None:
+                    sess_path.write_bytes(backup)
+                    try:
+                        os.chmod(sess_path, 0o600)
+                    except OSError:
+                        pass
+                raise
+            self._clients[clean] = c
+            return c
 
     async def remove_session(self, name: str, *, purge_file: bool = False) -> None:
-        async with self._locks.setdefault(name, asyncio.Lock()):
-            self._clients.pop(name, None)
-            if purge_file and (p := self.sessions_dir / f"{name}.tw_session").exists():
-                p.unlink()
+        clean = validate_name(name, "account name")
+        async with self._locks.setdefault(clean, asyncio.Lock()):
+            self._clients.pop(clean, None)
+            if purge_file and self.sessions_dir.exists():
+                p = _session_path(self.sessions_dir, clean)
+                if p.exists():
+                    p.unlink()
 
     def get(self, name: str) -> TwitterClient:
         if c := self._clients.get(name):

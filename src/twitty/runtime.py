@@ -15,7 +15,7 @@ from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Protocol
 
-from .db import Store
+from .db import Store, validate_name
 from .engine import Core, EventBus, NotificationsFeed, setup_logger
 from .twitter import AccountManager
 
@@ -40,7 +40,15 @@ def _make_discord(name: str, core: Core, config: dict) -> Subservice:
     return DiscordSubservice(name=name, core=core, config=config)
 
 
-CHANNEL_FACTORIES: dict[str, Callable[[str, Core, dict], Subservice]] = {"discord": _make_discord}
+def _make_telegram(name: str, core: Core, config: dict) -> Subservice:
+    from .channels.telegram.service import TelegramSubservice
+    return TelegramSubservice(name=name, core=core, config=config)
+
+
+CHANNEL_FACTORIES: dict[str, Callable[[str, Core, dict], Subservice]] = {
+    "discord": _make_discord,
+    "telegram": _make_telegram,
+}
 
 
 class ControlServer:
@@ -54,6 +62,10 @@ class ControlServer:
 
     async def start(self) -> None:
         self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.sock_path.parent, 0o700)
+        except OSError:
+            pass
         if self.sock_path.exists():
             self.sock_path.unlink()
         self._server = await asyncio.start_unix_server(self._on_client, path=str(self.sock_path))
@@ -73,7 +85,11 @@ class ControlServer:
             while line := await reader.readline():
                 try:
                     req = json.loads(line)
+                    if not isinstance(req, dict):
+                        raise ValueError("request must be a JSON object")
                     cmd, args = req.get("cmd", ""), req.get("args", {})
+                    if not isinstance(cmd, str) or not isinstance(args, dict):
+                        raise ValueError("invalid request format")
                     if (fn := self._handlers.get(cmd)) is None:
                         resp = {"ok": False, "error": f"unknown command '{cmd}'"}
                     else:
@@ -83,7 +99,7 @@ class ControlServer:
                     resp = {"ok": False, "error": str(e)}
                 writer.write((json.dumps(resp, ensure_ascii=False, default=str) + "\n").encode())
                 await writer.drain()
-        except ConnectionError, asyncio.IncompleteReadError:
+        except ConnectionError, asyncio.IncompleteReadError, ValueError:
             pass
         finally:
             writer.close()
@@ -182,10 +198,14 @@ class Registry:
         log.info("subservice '%s' stopped", name)
 
     async def stop_all(self) -> None:
-        await asyncio.gather(*(self.stop(n) for n in list(self._entries) if self._entries[n].task))
-        for t in list(self._bg):
+        # Cancel pending restart tasks first so none can race and spawn a new subservice during teardown.
+        bg = list(self._bg)
+        for t in bg:
             t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
         self._bg.clear()
+        await asyncio.gather(*(self.stop(n) for n in list(self._entries)))
 
     def check_and_restart(self) -> list[str]:
         now, restarted = time.monotonic(), []
@@ -221,10 +241,17 @@ class Supervisor:
         self.registry, self.control = Registry(), ControlServer(self.data_dir / "ctl.sock")
         self._feed: NotificationsFeed | None = None
         self._lock_file = None
+        self._ctl_lock = asyncio.Lock()
 
         for cmd, fn in {
             "ping": lambda a: {"ok": True, "pong": True},
-            "status": lambda a: {"ok": True, "accounts": self.core.accounts.names, "channels": self.store.channel_list(), "running": self.registry.running()},
+            "status": lambda a: {
+                "ok": True,
+                "accounts": self.core.accounts.names,
+                "channels": self.store.channel_list(),
+                "running": self.registry.running(),
+                "health": self.core.stats.snapshot(),
+            },
             "account.login": self._cmd_account_login,
             "account.logout": self._cmd_account_logout,
             "account.list": lambda a: {"ok": True, "accounts": self.store.account_list(active_names=set(self.core.accounts.names))},
@@ -237,59 +264,77 @@ class Supervisor:
             self.control.handle(cmd, fn)
 
     async def _cmd_account_login(self, args: dict) -> dict:
-        name, token, ct0 = str(args["name"]).strip(), str(args["auth_token"]).strip(), str(args.get("ct0", "")).strip()
-        if not name or not token:
-            return {"ok": False, "error": "account name and auth_token are required"}
-        self.store.account_upsert(name, token, ct0)
-        if self._feed:
-            await self._feed.stop_account(name)
-        await self.core.accounts.connect_session(name, token, ct0, replace=True)
-        if self._feed:
-            self._feed.start_account(name)
-        return {"ok": True, "account": name, "connected": True}
+        async with self._ctl_lock:
+            name = validate_name(str(args.get("name", "")), "account name")
+            token, ct0 = str(args.get("auth_token", "")).strip(), str(args.get("ct0", "")).strip()
+            if not token:
+                return {"ok": False, "error": "account name and auth_token are required"}
+            had_feed = bool(self._feed and name in self._feed._tasks)
+            if self._feed:
+                await self._feed.stop_account(name)
+            try:
+                await self.core.accounts.connect_session(name, token, ct0, replace=True)
+            except Exception:
+                # Restore previous poller if an existing session is still active after failed replacement.
+                if had_feed and self._feed and name in self.core.accounts.names:
+                    self._feed.start_account(name)
+                raise
+            self.store.account_upsert(name, token, ct0)
+            if self._feed:
+                self._feed.start_account(name)
+            return {"ok": True, "account": name, "connected": True}
 
     async def _cmd_account_logout(self, args: dict) -> dict:
-        name, purge = str(args["name"]).strip(), bool(args.get("purge", False))
-        if self.store.account_get(name) is None:
-            return {"ok": False, "error": f"unknown account '{name}'"}
-        if self._feed:
-            await self._feed.stop_account(name)
-        await self.core.accounts.remove_session(name, purge_file=purge)
-        (self.store.account_delete if purge else self.store.account_disable)(name)
-        return {"ok": True, "account": name, "purged": purge}
+        async with self._ctl_lock:
+            name = validate_name(str(args.get("name", "")), "account name")
+            purge = bool(args.get("purge", False))
+            if self.store.account_get(name) is None:
+                return {"ok": False, "error": f"unknown account '{name}'"}
+            if self._feed:
+                await self._feed.stop_account(name)
+            await self.core.accounts.remove_session(name, purge_file=purge)
+            (self.store.account_delete if purge else self.store.account_disable)(name)
+            return {"ok": True, "account": name, "purged": purge}
 
     async def _cmd_channel_add(self, args: dict) -> dict:
-        name, kind = args["name"], args["kind"]
-        if kind not in CHANNEL_FACTORIES:
-            return {"ok": False, "error": f"unknown channel kind '{kind}'"}
-        self.store.channel_add(name, kind, args.get("config", {}))
-        await self.registry.stop(name)
-        self.registry.unregister(name)
-        self._instantiate_channel(name)
-        if args.get("start", True):
-            await self.registry.start(name)
-        return {"ok": True, "saved": True, "started": name in self.registry.running()}
+        async with self._ctl_lock:
+            name = validate_name(str(args.get("name", "")), "channel name")
+            kind = str(args.get("kind", "")).strip()
+            cfg = args.get("config", {})
+            if kind not in CHANNEL_FACTORIES:
+                return {"ok": False, "error": f"unknown channel kind '{kind}'"}
+            if not isinstance(cfg, dict):
+                return {"ok": False, "error": "channel config must be a JSON object"}
+            self.store.channel_add(name, kind, cfg)
+            await self.registry.stop(name)
+            self.registry.unregister(name)
+            self._instantiate_channel(name)
+            if args.get("start", True):
+                await self.registry.start(name)
+            return {"ok": True, "saved": True, "started": name in self.registry.running()}
 
     async def _cmd_channel_del(self, args: dict) -> dict:
-        name = args["name"]
-        await self.registry.stop(name)
-        self.registry.unregister(name)
-        self.store.channel_del(name)
-        return {"ok": True}
+        async with self._ctl_lock:
+            name = args["name"]
+            await self.registry.stop(name)
+            self.registry.unregister(name)
+            self.store.channel_del(name)
+            return {"ok": True}
 
     async def _cmd_channel_toggle(self, args: dict, enabled: bool) -> dict:
-        existing = {c["name"] for c in self.store.channel_list()}
-        names = sorted(existing) if args.get("all") else (list(args["names"]) if args.get("names") else ([args["name"]] if args.get("name") else []))
-        if missing := [n for n in names if n not in existing]:
-            return {"ok": False, "error": f"unknown channel(s): {', '.join(missing)}"}
-        for n in names:
-            self.store.channel_enable(n, enabled)
-            if enabled:
-                self._instantiate_channel(n)
-                await self.registry.start(n)
-            else:
-                await self.registry.stop(n)
-        return {"ok": True, "changed": names, "enabled": enabled}
+        async with self._ctl_lock:
+            existing = {c["name"] for c in self.store.channel_list()}
+            names = sorted(existing) if args.get("all") else (list(args["names"]) if args.get("names") else ([args["name"]] if args.get("name") else []))
+            if missing := [n for n in names if n not in existing]:
+                return {"ok": False, "error": f"unknown channel(s): {', '.join(missing)}"}
+            for n in names:
+                self.store.channel_enable(n, enabled)
+                if enabled:
+                    self._instantiate_channel(n)
+                    await self.registry.start(n)
+                else:
+                    await self.registry.stop(n)
+            return {"ok": True, "changed": names, "enabled": enabled}
 
     def _instantiate_channel(self, name: str) -> Subservice | None:
         if svc := self.registry.get(name):
@@ -305,7 +350,13 @@ class Supervisor:
 
     def _acquire_lock(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        f = open(self.data_dir / "serve.lock", "a+")
+        try:
+            os.chmod(self.data_dir, 0o700)
+        except OSError:
+            pass
+        lock_path = self.data_dir / "serve.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        f = os.fdopen(fd, "r+")
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -313,6 +364,10 @@ class Supervisor:
             pid = f.read().strip()
             f.close()
             raise RuntimeError(f"another twitty serve instance is already running{f' (pid {pid})' if pid else ''}") from None
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
         f.seek(0)
         f.truncate()
         f.write(str(os.getpid()))
@@ -365,10 +420,12 @@ class Supervisor:
                         log.info("monitor restarted subservices: %s", restarted)
             log.info("shutdown requested")
         finally:
+            # Close control socket first so no new hot-management requests mutate state during teardown.
+            await self.control.stop()
             if self._feed:
                 await self._feed.stop()
+            await self.core.events.drain(timeout=10.0)
             await self.registry.stop_all()
-            await self.control.stop()
             self.store.close()
             self._release_lock()
             log.info("bye")

@@ -77,6 +77,10 @@ class TestDiscordRender:
         assert msg.embeds[1].author.name == "Bob (@bob)" and msg.embeds[1].footer.text == "Quote"
         assert _button_labels(msg.view) == ["View on X", "Quoted post"]
 
+        # Safe template substitution blocks format-string traversal and ignores unknown keys
+        safe = render_message(t, msg_template="hi {author} {url.__class__} {missing}")
+        assert safe.content == "hi @alice {url.__class__} {missing}"
+
     def test_retweet_of_quote_three_cards(self):
         t = Tweet(
             "5", "bob comment", _user("1", "alice", "Alice"), "2026-12-07T00:00:00+00:00", "https://x.com/alice/status/5",
@@ -140,17 +144,20 @@ class TestConcurrentDelivery:
         store.open()
         try:
             store.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "101"})
+            store.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "101", "type": "tweets"})
             store.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "102"})
             core = Core(store, AccountManager(store, tmp_path), EventBus())
             svc = DiscordSubservice("dc", core, {})
 
             order: list[tuple[int, str]] = []
+            seen_mentions = []
 
             class _FakeChannel:
                 def __init__(self, cid: int, delay: float):
                     self.cid, self.delay, self.guild = cid, delay, None
 
-                async def send(self, *, content, embeds, view):
+                async def send(self, *, content, embeds, view, allowed_mentions):
+                    seen_mentions.append(allowed_mentions)
                     await asyncio.sleep(self.delay)
                     order.append((self.cid, embeds[0].description))
 
@@ -163,9 +170,10 @@ class TestConcurrentDelivery:
             ]
             await svc._on_new_tweets(NewTweets(target="alice", account_name="main", tweets=tweets))
 
-            # Fast channel 102 finishes both tweets in order BEFORE slow channel 101 finishes
+            # Fast channel 102 finishes both tweets in order BEFORE slow channel 101 finishes; overlapping subs do not duplicate
             assert [m for c, m in order if c == 102] == ["first", "second"]
             assert [m for c, m in order if c == 101] == ["first", "second"]
             assert order[0][0] == 102 and order[1][0] == 102
+            assert all(not am.everyone and not am.users for am in seen_mentions)
         finally:
             store.close()

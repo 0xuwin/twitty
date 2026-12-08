@@ -1,12 +1,19 @@
-"""SQLite WAL storage with transactional write-through in-memory caches."""
+"""SQLite WAL storage with transactional write-through caches and restart-safe dedup state."""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import sqlite3
+import sys
+import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS account (name TEXT PRIMARY KEY, auth_token TEXT NOT NULL, "
@@ -23,7 +30,27 @@ _SCHEMA = (
     "UNIQUE (source_type, target, channel_name, dest_json));"
     "CREATE TABLE IF NOT EXISTS watermark (target TEXT NOT NULL, account_name TEXT NOT NULL, "
     "latest_tweet TEXT NOT NULL, PRIMARY KEY (target, account_name));"
+    "CREATE TABLE IF NOT EXISTS seen_tweet (tweet_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS idx_seen_tweet_at ON seen_tweet(seen_at DESC);"
 )
+
+
+def setup_logger(name: str = "twitty", level: int = logging.INFO) -> logging.Logger:
+    logger = logging.getLogger(name)
+    if not logger.handlers:
+        h = logging.StreamHandler(sys.stderr)
+        h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(h)
+        logger.setLevel(level)
+        logger.propagate = False
+    return logger
+
+
+def validate_name(name: str, label: str = "name") -> str:
+    clean = str(name).strip()
+    if not _NAME_RE.match(clean):
+        raise ValueError(f"invalid {label} '{name}': use 1-64 alphanumeric, '.', '_', or '-' characters")
+    return clean
 
 
 def norm_target(target: str) -> str:
@@ -50,7 +77,7 @@ def _chmod(path: Path, mode: int) -> None:
 
 
 class Store:
-    """WAL SQLite store with atomic write-through caches for subscriptions and watermarks."""
+    """WAL SQLite store with atomic write-through caches for subscriptions, watermarks, and seen IDs."""
 
     def __init__(self, path: str | Path):
         self.path = str(path)
@@ -78,8 +105,11 @@ class Store:
         if "ct0" not in {r["name"] for r in conn.execute("PRAGMA table_info(account)")}:
             conn.execute("ALTER TABLE account ADD COLUMN ct0 TEXT NOT NULL DEFAULT ''")
         conn.commit()
-        if self.path != ":memory:" and Path(self.path).exists():
-            _chmod(Path(self.path), 0o600)
+        if self.path != ":memory:":
+            for suffix in ("", "-wal", "-shm"):
+                f = Path(f"{self.path}{suffix}")
+                if f.exists():
+                    _chmod(f, 0o600)
         self._conn = conn
         self._subs = [
             Subscription(
@@ -110,14 +140,17 @@ class Store:
         with self.conn:
             return self.conn.execute(sql, params)
 
+    # --- accounts ---
+
     def account_get(self, name: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT name, auth_token, ct0, enabled FROM account WHERE name = ?", (name,)).fetchone()
 
     def account_upsert(self, name: str, auth_token: str, ct0: str = "") -> None:
+        clean = validate_name(name, "account name")
         self._run(
             "INSERT INTO account (name, auth_token, ct0, enabled) VALUES (?, ?, ?, 1) "
             "ON CONFLICT(name) DO UPDATE SET auth_token=excluded.auth_token, ct0=excluded.ct0, enabled=1",
-            (name, auth_token, ct0),
+            (clean, auth_token, ct0),
         )
 
     def account_disable(self, name: str) -> None:
@@ -133,14 +166,19 @@ class Store:
             for r in self.conn.execute("SELECT name, enabled, length(ct0) > 0 AS has_ct0 FROM account ORDER BY name")
         ]
 
+    # --- channels ---
+
     def channel_get(self, name: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT name, kind, config_json, enabled FROM channel WHERE name = ?", (name,)).fetchone()
 
     def channel_add(self, name: str, kind: str, config: dict) -> None:
+        clean = validate_name(name, "channel name")
+        if not isinstance(config, dict):
+            raise ValueError("channel config must be a JSON object")
         self._run(
             "INSERT INTO channel (name, kind, config_json, enabled) VALUES (?, ?, ?, 1) "
             "ON CONFLICT(name) DO UPDATE SET kind=excluded.kind, config_json=excluded.config_json, enabled=1",
-            (name, kind, json.dumps(config, ensure_ascii=False)),
+            (clean, kind, json.dumps(config, ensure_ascii=False)),
         )
 
     def channel_del(self, name: str) -> None:
@@ -158,27 +196,63 @@ class Store:
             for r in self.conn.execute("SELECT name, kind, enabled FROM channel ORDER BY name")
         ]
 
+    # --- subscriptions, watermarks & persistent seen IDs ---
+
+    def sub_exists(
+        self, *, target: str, channel_name: str, dest: dict | None = None, source_type: str = "notifications"
+    ) -> bool:
+        clean, dest_s = norm_target(target), json.dumps(dict(dest or {}), ensure_ascii=False)
+        return any(
+            s.source_type == source_type
+            and s.target == clean
+            and s.channel_name == channel_name
+            and json.dumps(s.dest, ensure_ascii=False) == dest_s
+            for s in self._subs
+        )
+
     def sub_add(
-        self, *, target: str, account_name: str, channel_name: str, dest: dict | None = None, source_type: str = "notifications"
+        self,
+        *,
+        target: str,
+        account_name: str,
+        channel_name: str,
+        dest: dict | None = None,
+        source_type: str = "notifications",
+        seed_watermark: bool = False,
     ) -> int:
         clean, dest_d = norm_target(target), dict(dest or {})
+        now_iso = datetime.now(UTC).isoformat() if seed_watermark else None
+        had_enabled = any(s.target == clean and s.account_name == account_name and s.enabled for s in self._subs)
+        should_seed = bool(now_iso and not had_enabled)
         try:
-            cur = self._run(
-                "INSERT INTO subscription (source_type, target, account_name, channel_name, dest_json) VALUES (?, ?, ?, ?, ?)",
-                (source_type, clean, account_name, channel_name, json.dumps(dest_d, ensure_ascii=False)),
-            )
-            sub_id = int(cur.lastrowid)
+            with self.conn:
+                cur = self.conn.execute(
+                    "INSERT INTO subscription (source_type, target, account_name, channel_name, dest_json) VALUES (?, ?, ?, ?, ?)",
+                    (source_type, clean, account_name, channel_name, json.dumps(dest_d, ensure_ascii=False)),
+                )
+                sub_id = int(cur.lastrowid)
+                if should_seed:
+                    self.conn.execute(
+                        "INSERT INTO watermark (target, account_name, latest_tweet) VALUES (?, ?, ?) "
+                        "ON CONFLICT(target, account_name) DO UPDATE SET latest_tweet = excluded.latest_tweet",
+                        (clean, account_name, now_iso),
+                    )
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"already subscribed to @{clean} on channel '{channel_name}'") from exc
+        if should_seed and now_iso is not None:
+            self._watermarks[(clean, account_name)] = now_iso
         self._subs.append(Subscription(sub_id, source_type, clean, account_name, channel_name, dest_d, None, True))
         return sub_id
 
-    def sub_remove_by(self, *, target: str, channel_name: str, channel_id: str | None = None) -> int:
+    def sub_remove_by(
+        self, *, target: str, channel_name: str, channel_id: str | None = None, thread_id: str | None = None
+    ) -> int:
         clean = norm_target(target)
         ids = [
             s.id for s in self._subs
             if s.channel_name == channel_name and s.target == clean
             and (channel_id is None or s.dest.get("channel_id") == str(channel_id))
+            and (thread_id is None or str(s.dest.get("thread_id") or "") == str(thread_id))
         ]
         if not ids:
             return 0
@@ -189,10 +263,12 @@ class Store:
         return len(ids)
 
     def sub_list(self, *, channel_name: str | None = None, enabled_only: bool = False) -> list[Subscription]:
-        if channel_name is None and not enabled_only:
-            return list(self._subs)
         return [
-            s for s in self._subs
+            Subscription(
+                s.id, s.source_type, s.target, s.account_name, s.channel_name,
+                dict(s.dest), dict(s.filters) if s.filters is not None else None, s.enabled,
+            )
+            for s in self._subs
             if (channel_name is None or s.channel_name == channel_name) and (not enabled_only or s.enabled)
         ]
 
@@ -202,15 +278,40 @@ class Store:
     def set_watermark(self, target: str, account_name: str, latest: str) -> None:
         self.set_watermarks([(target, account_name, latest)])
 
-    def set_watermarks(self, updates: list[tuple[str, str, str]]) -> None:
-        if not updates:
+    def set_watermarks(
+        self, updates: list[tuple[str, str, str]], *, seen_ids: list[str] | None = None, max_seen: int = 5000
+    ) -> None:
+        """Atomically persist watermark cursors and newly emitted tweet IDs in one transaction."""
+        if not updates and not seen_ids:
             return
-        rows = [(norm_target(t), a, ts) for t, a, ts in updates]
+        wm_rows = [(norm_target(t), a, ts) for t, a, ts in updates]
+        now_ns = time.time_ns()
         with self.conn:
-            self.conn.executemany(
-                "INSERT INTO watermark (target, account_name, latest_tweet) VALUES (?, ?, ?) "
-                "ON CONFLICT(target, account_name) DO UPDATE SET latest_tweet = excluded.latest_tweet",
-                rows,
-            )
-        for t, a, ts in rows:
+            if wm_rows:
+                self.conn.executemany(
+                    "INSERT INTO watermark (target, account_name, latest_tweet) VALUES (?, ?, ?) "
+                    "ON CONFLICT(target, account_name) DO UPDATE SET latest_tweet = excluded.latest_tweet",
+                    wm_rows,
+                )
+            if seen_ids:
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO seen_tweet (tweet_id, seen_at) VALUES (?, ?)",
+                    [(tid, now_ns + i) for i, tid in enumerate(seen_ids)],
+                )
+                if max_seen <= 0:
+                    self.conn.execute("DELETE FROM seen_tweet")
+                else:
+                    self.conn.execute(
+                        "DELETE FROM seen_tweet WHERE seen_at < COALESCE("
+                        "(SELECT seen_at FROM seen_tweet ORDER BY seen_at DESC LIMIT 1 OFFSET ?), -1)",
+                        (max_seen - 1,),
+                    )
+        for t, a, ts in wm_rows:
             self._watermarks[(t, a)] = ts
+
+    def load_seen_ids(self, limit: int = 5000) -> list[str]:
+        """Return persisted tweet IDs ordered oldest -> newest for Deduplicator warm-start."""
+        rows = list(
+            self.conn.execute("SELECT tweet_id FROM seen_tweet ORDER BY seen_at DESC LIMIT ?", (limit,))
+        )
+        return [r["tweet_id"] for r in reversed(rows)]

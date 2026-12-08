@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from .db import Store
-from .runtime import send_control_sync
+from .db import Store, validate_name
+from .runtime import CHANNEL_FACTORIES, send_control_sync
 
 app = typer.Typer(help="twitty: Twitter/X tracking and notification platform.", no_args_is_help=True)
 account_app = typer.Typer(help="Manage Twitter/X accounts.", no_args_is_help=True)
@@ -18,7 +20,16 @@ channel_app = typer.Typer(help="Manage channel subservices.", no_args_is_help=Tr
 app.add_typer(account_app, name="account")
 app.add_typer(channel_app, name="channel")
 
-DATA_DIR = Path.home() / ".local" / "share" / "twitty"
+
+def _default_data_dir() -> Path:
+    if custom := os.environ.get("TWITTY_DATA_DIR", "").strip():
+        return Path(custom).expanduser()
+    if xdg := os.environ.get("XDG_DATA_HOME", "").strip():
+        return Path(xdg).expanduser() / "twitty"
+    return Path.home() / ".local" / "share" / "twitty"
+
+
+DATA_DIR = _default_data_dir()
 SOCK, DB_PATH = DATA_DIR / "ctl.sock", DATA_DIR / "twitty.db"
 
 
@@ -53,8 +64,42 @@ def _query_or_db(cmd: str, db_fn) -> tuple[dict, bool]:
 
 
 def _unlink_session(name: str) -> None:
-    if (p := DATA_DIR / "sessions" / f"{name}.tw_session").exists():
+    clean = validate_name(name, "account name")
+    sessions_dir = (DATA_DIR / "sessions").resolve()
+    p = (sessions_dir / f"{clean}.tw_session").resolve()
+    if p.parent == sessions_dir and p.exists():
         p.unlink()
+
+
+def _parse_cookie_string(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+
+def _load_channel_config(config: str | None, config_file: Path | None) -> dict:
+    if config is not None and config_file is not None:
+        _die("specify either --config or --config-file, not both")
+    if config_file is not None:
+        try:
+            raw = config_file.read_text(encoding="utf-8")
+        except OSError as e:
+            _die(f"cannot read config file: {e}")
+    elif config == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = config or "{}"
+    try:
+        cfg = json.loads(raw)
+    except json.JSONDecodeError as e:
+        _die(f"invalid config JSON: {e}")
+    if not isinstance(cfg, dict):
+        _die("config JSON must be an object")
+    return cfg
 
 
 @app.command()
@@ -65,8 +110,12 @@ def login(
     cookies: str | None = typer.Option(None, help="Raw cookie string", hide_input=True),
 ) -> None:
     """Add or update a Twitter/X account using auth_token (+ optional ct0)."""
+    try:
+        name = validate_name(name, "account name")
+    except ValueError as e:
+        _die(str(e))
     if cookies:
-        parsed = dict(p.strip().split("=", 1) for p in cookies.split(";") if "=" in p)
+        parsed = _parse_cookie_string(cookies)
         token, ct0 = token or parsed.get("auth_token"), ct0 or parsed.get("ct0")
     existing = _with_store(lambda st: st.account_get(name)) if DB_PATH.exists() else None
     if token is None:
@@ -94,6 +143,10 @@ def logout(
     purge: bool = typer.Option(False, "--purge", help="Delete credentials and session file"),
 ) -> None:
     """Disable a Twitter/X account (or delete credentials with --purge)."""
+    try:
+        name = validate_name(name, "account name")
+    except ValueError as e:
+        _die(str(e))
     _ctl_or_fallback(
         "account.logout", {"name": name, "purge": purge},
         lambda: (_with_store(lambda st: (st.account_delete if purge else st.account_disable)(name)), purge and _unlink_session(name)),
@@ -138,15 +191,19 @@ def status() -> None:
 
 @channel_app.command("add")
 def channel_add(
-    name: str = typer.Argument(..., help="Instance name, e.g. 'discord-main'"),
-    kind: str = typer.Option(..., help="Plugin kind: discord"),
-    config: str | None = typer.Option(None, help='Config JSON, e.g. \'{"token": "..."}\''),
+    name: str = typer.Argument(..., help="Instance name, e.g. 'discord-main' or 'tg-main'"),
+    kind: str = typer.Option(..., help="Plugin kind: discord, telegram"),
+    config: str | None = typer.Option(None, help='Config JSON (or "-" to read from stdin)'),
+    config_file: Annotated[Path | None, typer.Option("--config-file", help="Path to JSON config file")] = None,
 ) -> None:
     """Register or update a channel instance."""
     try:
-        cfg = json.loads(config or "{}")
-    except json.JSONDecodeError as e:
-        _die(f"invalid config JSON: {e}")
+        name = validate_name(name, "channel name")
+    except ValueError as e:
+        _die(str(e))
+    if kind not in CHANNEL_FACTORIES:
+        _die(f"unknown channel kind '{kind}' (valid: {', '.join(sorted(CHANNEL_FACTORIES))})")
+    cfg = _load_channel_config(config, config_file)
     _ctl_or_fallback("channel.add", {"name": name, "kind": kind, "config": cfg}, lambda: _with_store(lambda st: st.channel_add(name, kind, cfg)))
     typer.secho(f"channel '{name}' ({kind}) ready", fg=typer.colors.GREEN)
 

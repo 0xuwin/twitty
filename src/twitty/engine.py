@@ -1,32 +1,23 @@
-"""Core engine: logger, EventBus, Deduplicator, Core facade, and NotificationsFeed."""
+"""Core engine: logger, drainable EventBus, composite-cursor Deduplicator, Core facade, and poller."""
 
 from __future__ import annotations
 
 import asyncio
-import logging
-import sys
+import random
+import time
 from collections import defaultdict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from .db import Store, Subscription, norm_target
+from .db import Store, Subscription, norm_target, setup_logger
 from .twitter import AccountManager, Tweet, TwitterClient, TwitterError
 
-
-def setup_logger(name: str = "twitty", level: int = logging.INFO) -> logging.Logger:
-    logger = logging.getLogger(name)
-    if not logger.handlers:
-        h = logging.StreamHandler(sys.stderr)
-        h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S"))
-        logger.addHandler(h)
-        logger.setLevel(level)
-        logger.propagate = False
-    return logger
-
-
 log = setup_logger("twitty.engine")
+_POLL_TIMEOUT = 45.0
+_HYDRATE_TIMEOUT = 8.0
+_HYDRATE_CONCURRENCY = 3
 
 
 @dataclass(slots=True)
@@ -34,6 +25,47 @@ class NewTweets:
     target: str
     account_name: str
     tweets: list[Tweet] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class HealthStats:
+    """Lightweight operational telemetry exposed via `twitty status`."""
+
+    started_at: float = field(default_factory=time.monotonic)
+    account_polls_ok: dict[str, str] = field(default_factory=dict)
+    account_last_err: dict[str, str] = field(default_factory=dict)
+    account_emitted: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    channel_delivered: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    channel_failed: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+
+    def record_poll_ok(self, account: str, emitted: int) -> None:
+        self.account_polls_ok[account] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.account_last_err.pop(account, None)
+        if emitted:
+            self.account_emitted[account] += emitted
+
+    def record_poll_err(self, account: str, err: str) -> None:
+        self.account_last_err[account] = err
+
+    def record_delivery(self, channel: str, *, ok: bool) -> None:
+        (self.channel_delivered if ok else self.channel_failed)[channel] += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "uptime_s": round(time.monotonic() - self.started_at, 1),
+            "polls": {
+                acct: {
+                    "last_ok": self.account_polls_ok.get(acct),
+                    "last_error": self.account_last_err.get(acct),
+                    "emitted": self.account_emitted.get(acct, 0),
+                }
+                for acct in sorted(set(self.account_polls_ok) | set(self.account_last_err) | set(self.account_emitted))
+            },
+            "deliveries": {
+                ch: {"ok": self.channel_delivered.get(ch, 0), "failed": self.channel_failed.get(ch, 0)}
+                for ch in sorted(set(self.channel_delivered) | set(self.channel_failed))
+            },
+        }
 
 
 class EventBus:
@@ -48,7 +80,8 @@ class EventBus:
     async def publish(self, event: Any) -> None:
         if not (handlers := list(self._subs.get(type(event), ()))):
             return
-        for h, res in zip(handlers, await asyncio.gather(*(h(event) for h in handlers), return_exceptions=True), strict=True):
+        results = await asyncio.gather(*(h(event) for h in handlers), return_exceptions=True)
+        for h, res in zip(handlers, results, strict=True):
             if isinstance(res, Exception):
                 log.error("event handler %r failed on %s: %s", h, type(event).__name__, res, exc_info=res)
 
@@ -57,35 +90,90 @@ class EventBus:
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
 
+    async def drain(self, timeout: float = 10.0) -> None:
+        """Wait for all in-flight async deliveries to finish before shutdown."""
+        if not self._tasks:
+            return
+        pending = list(self._tasks)
+        _, still = await asyncio.wait(pending, timeout=timeout)
+        for t in still:
+            t.cancel()
+        if still:
+            await asyncio.gather(*still, return_exceptions=True)
+
 
 def _iso_ts(s: str) -> float:
     dt = datetime.fromisoformat(s)
     return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
 
 
-class Deduplicator:
-    """O(1) sliding tweet-id window + epoch-second watermark filter."""
+def _snowflake(tid: str) -> int:
+    return int(tid) if tid.isdigit() else 0
 
-    def __init__(self, seen_window: int = 5000):
+
+def _parse_watermark(watermark: str | None) -> tuple[float | None, int | None]:
+    """Parse either legacy `ISO` or composite `ISO|tweet_id` watermark cursor."""
+    if not watermark:
+        return None, None
+    iso, sep, tid = watermark.partition("|")
+    return _iso_ts(iso), (_snowflake(tid) if sep and tid.isdigit() else None)
+
+
+def format_watermark(tweet: Tweet) -> str:
+    return f"{tweet.created_on}|{tweet.id}"
+
+
+def make_seen_key(tweet_id: str, scope: str = "") -> str:
+    return f"{scope}:{tweet_id}" if scope else tweet_id
+
+
+class Deduplicator:
+    """O(1) sliding tweet-id window + composite `(epoch, snowflake_id)` watermark filter.
+
+    Handles X's 1-second timestamp granularity without dropping same-second thread replies,
+    and scopes seen IDs per account so multiple accounts tracking the same target stay isolated.
+    """
+
+    def __init__(self, seen_window: int = 5000, initial_seen: Iterable[str] | None = None):
         self._seen: deque[str] = deque(maxlen=seen_window)
         self._seen_set: set[str] = set()
+        self.mark_seen(initial_seen or ())
 
-    def filter_new(self, tweets: list[Tweet], watermark: str | None) -> list[Tweet]:
-        wm_ts = _iso_ts(watermark) if watermark else None
-        seen, seen_set, maxlen = self._seen, self._seen_set, self._seen.maxlen
+    def _remember(self, key: str) -> None:
+        if key in self._seen_set:
+            return
+        if len(self._seen) == self._seen.maxlen:
+            self._seen_set.discard(self._seen[0])
+        self._seen.append(key)
+        self._seen_set.add(key)
+
+    def mark_seen(self, keys: Iterable[str], *, scope: str = "") -> None:
+        for k in keys:
+            self._remember(make_seen_key(k, scope))
+
+    def filter_new(
+        self, tweets: list[Tweet], watermark: str | None, *, scope: str = "", commit: bool = True
+    ) -> list[Tweet]:
+        wm_ts, wm_id = _parse_watermark(watermark)
         fresh: list[Tweet] = []
+        batch_seen: set[str] = set()
         for t in tweets:
-            if t.id in seen_set:
+            key = make_seen_key(t.id, scope)
+            if key in self._seen_set or key in batch_seen:
                 continue
-            if len(seen) == maxlen:
-                seen_set.discard(seen[0])
-            seen.append(t.id)
-            seen_set.add(t.id)
             ts = t.created_ts if t.created_ts is not None else _iso_ts(t.created_on)
-            if wm_ts is None or ts > wm_ts:
-                fresh.append(t)
+            if wm_ts is not None:
+                if ts < wm_ts:
+                    continue
+                if ts == wm_ts and (wm_id is None or _snowflake(t.id) <= wm_id):
+                    continue
+            batch_seen.add(key)
+            fresh.append(t)
         if len(fresh) > 1:
-            fresh.sort(key=lambda t: t.created_ts or 0.0)
+            fresh.sort(key=lambda t: (t.created_ts or 0.0, _snowflake(t.id)))
+        if commit:
+            for t in fresh:
+                self._remember(make_seen_key(t.id, scope))
         return fresh
 
 
@@ -94,6 +182,7 @@ class Core:
     store: Store
     accounts: AccountManager
     events: EventBus
+    stats: HealthStats = field(default_factory=HealthStats)
 
     async def twitter_client(self, account_name: str) -> TwitterClient:
         c = self.accounts.get(account_name)
@@ -105,19 +194,32 @@ class Core:
 
     async def add_subscription(self, *, target: str, account_name: str | None = None, channel_name: str, dest: dict) -> int:
         acct = account_name or self.default_account()
+        if self.store.sub_exists(target=target, channel_name=channel_name, dest=dest):
+            raise ValueError(f"already subscribed to @{norm_target(target)} on channel '{channel_name}'")
         client = await self.twitter_client(acct)
         user = await client.get_user(target)
+        if self.store.sub_exists(target=user.username, channel_name=channel_name, dest=dest):
+            raise ValueError(f"already subscribed to @{norm_target(user.username)} on channel '{channel_name}'")
         await client.call("follow_user", user.id)
         await client.call("enable_user_notification", user.id)
-        return self.store.sub_add(target=user.username, account_name=acct, channel_name=channel_name, dest=dest)
+        # Seed initial watermark to now(UTC) so newly tracked accounts do not flood historical posts.
+        return self.store.sub_add(
+            target=user.username, account_name=acct, channel_name=channel_name, dest=dest, seed_watermark=True
+        )
 
-    async def remove_subscription(self, *, target: str, channel_name: str, channel_id: str | None = None) -> int:
+    async def remove_subscription(
+        self, *, target: str, channel_name: str, channel_id: str | None = None, thread_id: str | None = None
+    ) -> int:
         clean = norm_target(target)
         affected = {
             s.account_name for s in self.store.sub_list(channel_name=channel_name)
-            if s.target == clean and (channel_id is None or s.dest.get("channel_id") == str(channel_id))
+            if s.target == clean
+            and (channel_id is None or s.dest.get("channel_id") == str(channel_id))
+            and (thread_id is None or str(s.dest.get("thread_id") or "") == str(thread_id))
         }
-        removed = self.store.sub_remove_by(target=clean, channel_name=channel_name, channel_id=channel_id)
+        removed = self.store.sub_remove_by(
+            target=clean, channel_name=channel_name, channel_id=channel_id, thread_id=thread_id
+        )
         if removed:
             remaining = self.store.sub_list(enabled_only=True)
             for acct in affected:
@@ -144,7 +246,8 @@ class Core:
 
 class NotificationsFeed:
     def __init__(self, core: Core, poll_interval: float = 60.0):
-        self.core, self.poll_interval, self.dedup = core, poll_interval, Deduplicator()
+        self.core, self.poll_interval = core, poll_interval
+        self.dedup = Deduplicator(initial_seen=core.store.load_seen_ids())
         self._tasks: dict[str, asyncio.Task] = {}
 
     def start(self) -> None:
@@ -170,28 +273,64 @@ class NotificationsFeed:
 
     async def _poll(self, account_name: str) -> None:
         client = self.core.accounts.get(account_name)
+        hydrate_sem = asyncio.Semaphore(_HYDRATE_CONCURRENCY)
+
+        async def _hydrate(tw: Tweet) -> Tweet:
+            async with hydrate_sem:
+                try:
+                    return await asyncio.wait_for(client.hydrate_long_tweet(tw), timeout=_HYDRATE_TIMEOUT)
+                except TimeoutError:
+                    log.debug("hydration timed out for tweet %s; delivering truncated text", tw.id)
+                    return tw
+
+        consecutive_errors = 0
         while True:
+            sleep_for = self.poll_interval
             try:
                 targets = {
                     s.target for s in self.core.list_subscriptions(enabled_only=True)
                     if s.source_type == "notifications" and s.account_name == account_name
                 }
                 if targets:
+                    raw_tweets = await asyncio.wait_for(client.get_tweet_notifications(), timeout=_POLL_TIMEOUT)
                     by_author: dict[str, list[Tweet]] = {}
-                    for tw in await client.get_tweet_notifications():
+                    for tw in raw_tweets:
                         by_author.setdefault(tw.author.username.lower(), []).append(tw)
-                    wm_updates, events = [], []
+                    wm_updates: list[tuple[str, str, str]] = []
+                    emitted_keys: list[str] = []
+                    events: list[NewTweets] = []
                     for tgt in targets:
-                        if (cands := by_author.get(tgt)) and (fresh := self.dedup.filter_new(cands, self.core.store.get_watermark(tgt, account_name))):
-                            wm_updates.append((tgt, account_name, fresh[-1].created_on))
+                        cands = by_author.get(tgt)
+                        if not cands:
+                            continue
+                        fresh = self.dedup.filter_new(
+                            cands, self.core.store.get_watermark(tgt, account_name), scope=account_name, commit=False
+                        )
+                        if fresh:
+                            fresh = list(await asyncio.gather(*(_hydrate(t) for t in fresh)))
+                            wm_updates.append((tgt, account_name, format_watermark(fresh[-1])))
+                            emitted_keys.extend(make_seen_key(t.id, account_name) for t in fresh)
                             events.append(NewTweets(target=tgt, account_name=account_name, tweets=fresh))
                     if wm_updates:
-                        self.core.store.set_watermarks(wm_updates)
+                        self.core.store.set_watermarks(wm_updates, seen_ids=emitted_keys)
+                        self.dedup.mark_seen(emitted_keys)
                         for ev in events:
                             log.info("found %d new tweet(s) for @%s", len(ev.tweets), ev.target)
                             self.core.events.publish_nowait(ev)
+                    consecutive_errors = 0
+                    self.core.stats.record_poll_ok(account_name, len(emitted_keys))
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                log.exception("notifications poll failed for account '%s'", account_name)
-            await asyncio.sleep(self.poll_interval)
+            except Exception as exc:
+                consecutive_errors += 1
+                self.core.stats.record_poll_err(account_name, str(exc))
+                if consecutive_errors >= 2:
+                    client.reset_transaction()
+                sleep_for = min(self.poll_interval * (2 ** min(consecutive_errors, 4)), 300.0) + random.uniform(0.0, 2.0)
+                log.exception(
+                    "notifications poll failed for account '%s' (streak=%d, retry in %.1fs)",
+                    account_name,
+                    consecutive_errors,
+                    sleep_for,
+                )
+            await asyncio.sleep(sleep_for)

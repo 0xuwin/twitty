@@ -77,6 +77,43 @@ class TestSubscriptionsAndWatermarks:
             assert st2.get_watermark("a", "m") == "2026-01-02T00:00:00+00:00"
             assert st2.get_watermark("b", "m") == "2026-01-03T00:00:00+00:00"
 
+    def test_seed_watermark_on_first_sub_and_seen_ids_persistence(self, tmp_path: Path):
+        db_file = tmp_path / "seed.db"
+        with Store(db_file) as st:
+            st.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "1"}, seed_watermark=True)
+            seeded = st.get_watermark("alice", "main")
+            assert seeded is not None
+            # Second channel subscribing to the same target must not overwrite existing watermark
+            st.set_watermark("alice", "main", "2026-01-01T00:00:00+00:00|50")
+            st.sub_add(target="alice", account_name="main", channel_name="tg", dest={"channel_id": "2"}, seed_watermark=True)
+            assert st.get_watermark("alice", "main") == "2026-01-01T00:00:00+00:00|50"
+
+            st.set_watermarks([], seen_ids=["10", "20", "30"], max_seen=2)
+            assert st.load_seen_ids() == ["20", "30"]
+            idx = st.conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_seen_tweet_at'").fetchone()
+            assert idx is not None
+
+            # Removing all subs and re-subscribing refreshes a stale watermark so historical tweets do not flood
+            st.sub_remove_by(target="alice", channel_name="dc")
+            st.sub_remove_by(target="alice", channel_name="tg")
+            st.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "1"}, seed_watermark=True)
+            assert st.get_watermark("alice", "main") != "2026-01-01T00:00:00+00:00|50"
+        with Store(db_file) as st2:
+            assert st2.load_seen_ids() == ["20", "30"]
+
+    def test_validation_and_defensive_sub_list_copies(self, store: Store):
+        with pytest.raises(ValueError, match="invalid account name"):
+            store.account_upsert("../escape", "tok")
+        with pytest.raises(ValueError, match="invalid channel name"):
+            store.channel_add("bad/name", "telegram", {})
+        with pytest.raises(ValueError, match="JSON object"):
+            store.channel_add("tg", "telegram", ["not-a-dict"])  # type: ignore[arg-type]
+
+        store.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "1"})
+        copy = store.sub_list()[0]
+        copy.dest["channel_id"] = "mutated"
+        assert store.sub_list()[0].dest["channel_id"] == "1"
+
 
 class TestAccountAndChannelStore:
     def test_account_ops_redact_secrets(self, store: Store):

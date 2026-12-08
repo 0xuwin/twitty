@@ -14,8 +14,9 @@ Twitter/X tracking and notification platform built on [tweety](https://github.co
 # 1. Add a Twitter/X account (prompts for auth_token and ct0 cookies)
 uv run twitty login main
 
-# 2. Register a Discord channel instance
+# 2. Register channel instance(s)
 uv run twitty channel add discord-main --kind discord --config '{"token": "<discord bot token>"}'
+uv run twitty channel add tg-main --kind telegram --config '{"token": "<telegram bot token>", "allowed_users": ["<your telegram user id>"]}'
 
 # 3. Start the daemon
 uv run twitty serve --poll-interval 30
@@ -33,7 +34,15 @@ Inside Discord, manage subscriptions per channel with:
 - `/twitty remove <username>`
 - `/twitty list`
 
-Access control for a Discord channel instance is secure by default (only the bot application owner can run `/twitty` commands) and can be scoped in its config JSON with optional `allowed_channels`, `allowed_guilds`, and `allowed_users` ID lists.
+Inside Telegram (use your DM with the bot as an admin console, or run commands in groups):
+- `/add <username> [chat=<id|@channel>] [topic=<id>] [type=all|tweets|retweets|quotes] [account=<alias>]`
+- `/remove <username> [chat=<id|@channel>] [topic=<id>]`
+- `/list [chat=<id|@channel|all>] [topic=<id>]`
+- `/id` (or forward any broadcast channel post to the bot DM to inspect its numeric chat ID and posting permission)
+
+Access control is secure by default:
+- Discord: only the bot application owner can run `/twitty` commands unless `allowed_users`, `allowed_guilds`, or `allowed_channels` are configured.
+- Telegram: only users in `allowed_users` can run commands; optional `allowed_chats` restricts management and delivery, and `"dm_only_commands": true` limits management strictly to private DMs.
 
 State is stored under `~/.local/share/twitty/` (`twitty.db`, `ctl.sock`, `serve.lock`, `sessions/`). Standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables are respected.
 
@@ -45,6 +54,7 @@ State is stored under `~/.local/share/twitty/` (`twitty.db`, `ctl.sock`, `serve.
 - `engine.py` — `Core` facade, `EventBus`, O(1) `Deduplicator`, and `NotificationsFeed` poller with batched watermark commits
 - `runtime.py` — `Supervisor` (`serve.lock`), `ControlServer`, and `Registry` with exponential crash backoff
 - `channels/discord/` — Native Embed rendering, slash commands with `AccessPolicy`, and concurrent per-channel delivery
+- `channels/telegram/` — Pure `httpx` Bot API long polling, HTML cards with `<blockquote>` nesting, DM admin console for groups/topics/broadcast channels, and concurrent per-chat delivery
 
 ## Development
 

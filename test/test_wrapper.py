@@ -1,9 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
-from twitty.twitter import _extract_ondemand_hash, _fetch_xweb_tx_js, _parse_tweet
+import pytest
+
+from twitty.db import Store
+from twitty.twitter import (
+    _TX_ASSET_CACHE,
+    _TX_CACHE_MAX,
+    AccountManager,
+    TwitterClient,
+    TwitterError,
+    _cached_get_text,
+    _extract_ondemand_hash,
+    _fetch_xweb_tx_js,
+    _parse_tweet,
+    _session_path,
+    apply_tweety_patches,
+)
 
 
 def _raw_user(
@@ -80,6 +97,20 @@ class TestWrapperParsing:
         assert t.quoted_author is not None and t.quoted_author.username == "carol"
         assert t.quoted_text == "quoted body" and t.quoted_url == "https://x.com/carol/status/300"
 
+    async def test_hydrate_long_tweet_fetches_full_note_tweet(self):
+        short_body = ("a" * 260) + "…"
+        full_body = "a" * 900
+        tw = _parse_tweet(_raw_tweet("500", short_body))
+        client = object.__new__(TwitterClient)
+
+        async def fake_call(method: str, *args):
+            assert method == "tweet_detail" and args == ("500",)
+            return _raw_tweet("500", full_body)
+
+        client.call = fake_call
+        hydrated = await client.hydrate_long_tweet(tw)
+        assert hydrated.text == full_body
+
 
 class TestCompatOndemandExtraction:
     def test_legacy_and_two_map_webpack_formats(self):
@@ -100,3 +131,70 @@ class TestCompatOndemandExtraction:
 
         html = '<script src="https://abs.twimg.com/x-web/x-web/entry-client-ABC.js"></script>'
         assert await _fetch_xweb_tx_js(_FakeSession(), html) == "mock-tx-js-payload"
+
+    async def test_init_local_api_lock_prevents_concurrent_cookie_wipe(self):
+        apply_tweety_patches()
+        from tweety import http as _http
+
+        guest_calls = 0
+
+        class _FakeReq:
+            def __init__(self):
+                self._transaction = object()
+                self._guest_token = None
+                self.cookies = {"auth_token": "secret", "ct0": "csrf"}
+
+            async def remove_cookies(self):
+                saved = dict(self.cookies)
+                self.cookies = {}
+                await asyncio.sleep(0.01)
+                return saved
+
+            async def _get_guest_token(self):
+                nonlocal guest_calls
+                guest_calls += 1
+                await asyncio.sleep(0.02)
+                return "guest123"
+
+        req = _FakeReq()
+        await asyncio.gather(_http.Request._init_local_api(req), _http.Request._init_local_api(req))
+        assert guest_calls == 1
+        assert req._guest_token == "guest123"
+        assert req.cookies == {"auth_token": "secret", "ct0": "csrf"}
+
+    async def test_tx_asset_cache_is_bounded_and_session_path_blocks_traversal(self, tmp_path: Path):
+        _TX_ASSET_CACHE.clear()
+
+        class _FakeSession:
+            async def get(self, url: str, timeout: float = 15.0):
+                return SimpleNamespace(text=f"js:{url}", raise_for_status=lambda: None)
+
+        for i in range(_TX_CACHE_MAX + 5):
+            await _cached_get_text(_FakeSession(), f"https://abs.twimg.com/chunk-{i}.js")
+        assert len(_TX_ASSET_CACHE) <= _TX_CACHE_MAX
+
+        with pytest.raises(ValueError, match="invalid account name"):
+            _session_path(tmp_path, "../../etc/passwd")
+
+    async def test_connect_session_replace_restores_backup_on_failure(self, tmp_path: Path, monkeypatch):
+        store = Store(tmp_path / "t.db")
+        store.open()
+        try:
+            mgr = AccountManager(store, tmp_path)
+            mgr.sessions_dir.mkdir(parents=True, exist_ok=True)
+            existing_file = mgr.sessions_dir / "main.tw_session"
+            existing_file.write_bytes(b"good-session-bytes")
+            sentinel = object()
+            mgr._clients["main"] = sentinel  # type: ignore[assignment]
+
+            async def fail_connect(self):
+                raise TwitterError("bad token")
+
+            monkeypatch.setattr(TwitterClient, "connect", fail_connect)
+            with pytest.raises(TwitterError, match="bad token"):
+                await mgr.connect_session("main", "bad", replace=True)
+
+            assert mgr._clients["main"] is sentinel
+            assert existing_file.read_bytes() == b"good-session-bytes"
+        finally:
+            store.close()

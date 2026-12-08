@@ -9,12 +9,14 @@ import discord
 
 from ...db import Subscription
 from ...twitter import Media, Tweet, User
+from ..common import collect_video_links, format_media_summary
 
 _COLORS = {"tweet": 0x1D9BF0, "retweet": 0x00BA7C, "quote": 0x7C5CFF}
 _NESTED_COLOR = 0x4E5058
 _VERBS = {"tweet": "posted", "retweet": "retweeted", "quote": "quoted"}
 _KIND_LABELS = {"tweet": "Post", "retweet": "Retweet", "quote": "Quote"}
 _URL_RE, _MD_RE = re.compile(r"https?://\S+"), re.compile(r"([\\*_~`|])")
+_TPL_VAR_RE = re.compile(r"\{(mention|author|username|action|verb|url)\}")
 
 
 def escape_markdown(text: str) -> str:
@@ -37,19 +39,7 @@ class RenderedMessage:
 
 
 def _format_media_summary(media: Media) -> str:
-    v, p, g = media.video_count, media.photo_count, media.gif_count
-    if not (v or p or g) and media.urls:
-        if media.type == "video":
-            v = len(media.urls)
-        elif media.type == "animated_gif":
-            g = len(media.urls)
-        else:
-            p = len(media.urls)
-    return " · ".join(
-        f"{n} {s if n == 1 else pl}"
-        for n, s, pl in ((v, "Video", "Videos"), (p, "Image", "Images"), (g, "GIF", "GIFs"))
-        if n
-    )
+    return format_media_summary(media)
 
 
 def _make_card(user: User, desc: str | None, color: int) -> discord.Embed:
@@ -74,11 +64,7 @@ def _attach_media(embeds: list[discord.Embed], card: discord.Embed, media: Media
 def _build_link_view(tweet: Tweet) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     links: list[tuple[str, str]] = [("View on X", tweet.canonical_url)]
-    vlinks = [
-        u
-        for m in (tweet.media, tweet.quoted_media)
-        for u in (m.video_urls or ([m.video_url] if m.video_url and m.type in ("video", "animated_gif") else []))
-    ][:4]
+    vlinks = collect_video_links(tweet, limit=4)
     if len(vlinks) == 1:
         links.append(("Watch video", vlinks[0]))
     else:
@@ -120,16 +106,8 @@ def render_embeds(tweet: Tweet) -> list[discord.Embed]:
         footer_card = q_card
 
     meta = [_KIND_LABELS.get(tweet.kind, "Post")]
-    if medias:
-        merged = Media(
-            type=next((m.type for m in medias if m.type), None),
-            urls=[u for m in medias for u in m.urls],
-            photo_count=sum(m.photo_count for m in medias),
-            video_count=sum(m.video_count for m in medias),
-            gif_count=sum(m.gif_count for m in medias),
-        )
-        if summary := _format_media_summary(merged):
-            meta.append(summary)
+    if medias and (summary := format_media_summary(*medias)):
+        meta.append(summary)
     footer_card.set_footer(text="\u2002|\u2002".join(meta))
     footer_card.timestamp = discord.utils.parse_time(tweet.created_on)
     return embeds
@@ -139,10 +117,15 @@ def render_message(tweet: Tweet, *, mention: str = "", msg_template: str | None 
     content = None
     if mention or msg_template:
         tpl = msg_template or "{mention}**@{username}** {verb}"
-        content = tpl.format(
-            mention=mention, author=f"@{tweet.author.username}", username=tweet.author.username,
-            action=tweet.kind, verb=_VERBS.get(tweet.kind, "posted"), url=tweet.canonical_url,
-        ).strip()
+        vals = {
+            "mention": mention,
+            "author": f"@{tweet.author.username}",
+            "username": tweet.author.username,
+            "action": tweet.kind,
+            "verb": _VERBS.get(tweet.kind, "posted"),
+            "url": tweet.canonical_url,
+        }
+        content = _TPL_VAR_RE.sub(lambda m: vals[m.group(1)], tpl).strip()
     return RenderedMessage(content=content, embeds=render_embeds(tweet), view=_build_link_view(tweet))
 
 

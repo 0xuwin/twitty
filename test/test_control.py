@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from twitty.channels.common import retry_async
 from twitty.engine import EventBus, NewTweets
 from twitty.runtime import (
     MAX_CONSECUTIVE_FAILURES,
@@ -50,6 +51,7 @@ class TestControlSocket:
     async def test_malformed_json_returns_error(self, sock_dir: Path):
         sock = sock_dir / "ctl.sock"
         server = ControlServer(sock)
+        server.handle("ping", lambda a: {"ok": True, "pong": True})
         await server.start()
         try:
             reader, writer = await asyncio.open_unix_connection(str(sock))
@@ -59,6 +61,18 @@ class TestControlSocket:
             writer.close()
             await writer.wait_closed()
             assert b'"ok": false' in line
+
+            # Non-dict JSON returns structured error; oversized line closes gracefully without server crash
+            r2, w2 = await asyncio.open_unix_connection(str(sock))
+            w2.write(b"[]\n")
+            await w2.drain()
+            line2 = await asyncio.wait_for(r2.readline(), timeout=5)
+            assert b'"ok": false' in line2
+            w2.write(b"x" * 70_000 + b"\n")
+            await w2.drain()
+            w2.close()
+            await w2.wait_closed()
+            assert await send_control(sock, "ping", {}) == {"ok": True, "pong": True}
         finally:
             await server.stop()
 
@@ -99,6 +113,21 @@ class TestEventBus:
         assert len(bus._tasks) == 1
         await asyncio.wait_for(done.wait(), timeout=2)
         await asyncio.sleep(0.01)
+        assert len(bus._tasks) == 0
+
+    async def test_drain_waits_for_inflight_deliveries(self):
+        bus = EventBus()
+        completed: list[str] = []
+
+        async def slow_handler(ev):
+            await asyncio.sleep(0.05)
+            completed.append(ev.target)
+
+        bus.subscribe(NewTweets, slow_handler)
+        bus.publish_nowait(NewTweets(target="alice", account_name="main"))
+        assert completed == []
+        await bus.drain(timeout=2.0)
+        assert completed == ["alice"]
         assert len(bus._tasks) == 0
 
 
@@ -163,3 +192,39 @@ class TestRegistryAndLock:
             sup1._release_lock()
         sup2._acquire_lock()
         sup2._release_lock()
+
+    async def test_login_failure_preserves_existing_db_credentials_and_retry_cap(self, tmp_path: Path):
+        sup = Supervisor(data_dir=tmp_path)
+        sup.store.open()
+        try:
+            sup.store.account_upsert("main", "good-tok", "good-ct0")
+
+            async def fail_connect(*args, **kwargs):
+                raise RuntimeError("invalid credentials")
+
+            sup.core.accounts.connect_session = fail_connect  # type: ignore[method-assign]
+            with pytest.raises(RuntimeError, match="invalid credentials"):
+                await sup._cmd_account_login({"name": "main", "auth_token": "bad-tok"})
+            row = sup.store.account_get("main")
+            assert row is not None and row["auth_token"] == "good-tok"
+
+            bad_cfg = await sup._cmd_channel_add({"name": "tg", "kind": "telegram", "config": ["not-dict"]})
+            assert bad_cfg["ok"] is False
+        finally:
+            sup.store.close()
+
+        calls = 0
+
+        async def rate_limited():
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("429")
+
+        ok = await retry_async(
+            rate_limited,
+            attempts=3,
+            retry_on=(RuntimeError,),
+            retry_after_fn=lambda _: 3600.0,
+            max_retry_after=30.0,
+        )
+        assert ok is False and calls == 1

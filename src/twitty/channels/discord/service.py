@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import os
-from collections import defaultdict
 from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
 
 from ...engine import Core, NewTweets, setup_logger
+from ..common import fanout, resolve_proxy, retry_async, route_tweets
 from .render import RenderedMessage, render_message, render_subscriptions
 
 log = setup_logger("twitty.channel.discord")
@@ -141,22 +140,25 @@ class DiscordSubservice:
         token = self.config.get("token")
         if not token:
             raise RuntimeError(f"discord channel '{self.name}' missing config key 'token'")
-        proxy = next((v for v in (self.config.get("proxy"), *(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))) if v), None)
         self._ready = asyncio.Event()
-        bot = discord.Client(intents=discord.Intents(guilds=True, messages=True), proxy=proxy)
+        bot = discord.Client(
+            intents=discord.Intents(guilds=True, messages=True),
+            proxy=resolve_proxy(self.config, allow_all_proxy=False),
+        )
         tree = app_commands.CommandTree(bot)
         setup_commands(tree, self.core, self.name, policy=self._policy)
 
         @bot.event
         async def on_ready() -> None:
-            try:
-                info = await bot.application_info()
-                self._policy.owner_ids = {str(m.id) for m in info.team.members} if info.team else ({str(info.owner.id)} if info.owner else set())
-            except Exception:
-                log.exception("failed to fetch discord application owner")
-            await tree.sync()
+            if not self._ready.is_set():
+                try:
+                    info = await bot.application_info()
+                    self._policy.owner_ids = {str(m.id) for m in info.team.members} if info.team else ({str(info.owner.id)} if info.owner else set())
+                except Exception:
+                    log.exception("failed to fetch discord application owner")
+                await tree.sync()
+                self._ready.set()
             log.info("discord channel '%s' online as %s", self.name, bot.user)
-            self._ready.set()
 
         self._bot = bot
         self._unsub = self.core.events.subscribe(NewTweets, self._on_new_tweets)
@@ -215,44 +217,37 @@ class DiscordSubservice:
     async def _on_new_tweets(self, event: NewTweets) -> None:
         if not self._bot:
             return
-        by_channel: dict[str, list[tuple]] = defaultdict(list)
-        for s in self.core.list_subscriptions(channel_name=self.name, enabled_only=True):
-            if s.target != event.target.lower() or s.account_name != event.account_name:
-                continue
-            if not (cid := s.dest.get("channel_id")):
-                continue
-            kf = str(s.dest.get("type", "all"))
-            if matched := [t for t in event.tweets if kf == "all" or t.kind == kf.rstrip("s")]:
-                by_channel[str(cid)].append((s, matched))
-        if not by_channel:
-            return
-
+        grouped = route_tweets(self.core, self.name, event, key_fn=lambda s: str(cid) if (cid := s.dest.get("channel_id")) else None)
         cache: dict[tuple[str, str, str | None], RenderedMessage] = {}
 
         async def _deliver_channel(cid: str, items: list[tuple]) -> None:
-            async with self._sem:
-                if (ch := await self._resolve_channel(cid)) is None:
-                    return
-                guild = getattr(ch, "guild", None)
-                if not self._policy.can_deliver(guild_id=guild.id if guild else None, channel_id=cid):
-                    log.warning("skipping delivery to disallowed discord channel %s", cid)
-                    return
-                for sub, tweets in items:
-                    rid = sub.dest.get("role_id")
-                    role = guild.get_role(int(rid)) if (rid and guild) else None
-                    mention, tpl = (f"{role.mention} " if role else ""), sub.dest.get("msg")
-                    for tw in tweets:
-                        key = (tw.id, mention, tpl)
-                        if (payload := cache.get(key)) is None:
-                            payload = cache[key] = render_message(tw, mention=mention, msg_template=tpl)
-                        for attempt in range(3):
-                            try:
-                                await ch.send(content=payload.content, embeds=payload.embeds, view=payload.view)
-                                break
-                            except (TimeoutError, discord.HTTPException) as e:
-                                log.warning("deliver to %s failed (%d/3): %s", cid, attempt + 1, e)
-                                await asyncio.sleep(2 * (attempt + 1))
-                        else:
-                            log.error("giving up delivering tweet %s to %s", tw.id, cid)
+            if (ch := await self._resolve_channel(cid)) is None:
+                return
+            guild = getattr(ch, "guild", None)
+            if not self._policy.can_deliver(guild_id=guild.id if guild else None, channel_id=cid):
+                log.warning("skipping delivery to disallowed discord channel %s", cid)
+                return
+            seen_keys: set[tuple[str, str, str | None]] = set()
+            for sub, tweets in items:
+                rid = sub.dest.get("role_id")
+                role = guild.get_role(int(rid)) if (rid and guild) else None
+                mention, tpl = (f"{role.mention} " if role else ""), sub.dest.get("msg")
+                allowed = discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False)
+                for tw in tweets:
+                    key = (tw.id, mention, tpl)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    if (payload := cache.get(key)) is None:
+                        payload = cache[key] = render_message(tw, mention=mention, msg_template=tpl)
+                    ok = await retry_async(
+                        lambda p=payload, am=allowed: ch.send(content=p.content, embeds=p.embeds, view=p.view, allowed_mentions=am),
+                        retry_on=(TimeoutError, discord.HTTPException),
+                        retry_after_fn=lambda e: getattr(e, "retry_after", None),
+                        on_retry=lambda n, e, d, c=cid: log.warning("deliver to %s failed (%d/3): %s (retry in %.1fs)", c, n, e, d),
+                    )
+                    self.core.stats.record_delivery(self.name, ok=ok)
+                    if not ok:
+                        log.error("giving up delivering tweet %s to %s", tw.id, cid)
 
-        await asyncio.gather(*(_deliver_channel(c, it) for c, it in by_channel.items()), return_exceptions=True)
+        await fanout(grouped, _deliver_channel, sem=self._sem, logger=log)
