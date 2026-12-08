@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+.env
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+*.pyo
+*.db
+*.db-shm
+*.db-wal
+assets
+test
+compose.yaml
+.env.example

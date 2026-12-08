@@ -44,7 +44,26 @@ Access control is secure by default:
 - Discord: only the bot application owner can run `/twitty` commands unless `allowed_users`, `allowed_guilds`, or `allowed_channels` are configured.
 - Telegram: only users in `allowed_users` can run commands; optional `allowed_chats` restricts management and delivery, and `"dm_only_commands": true` limits management strictly to private DMs.
 
-State is stored under `~/.local/share/twitty/` (`twitty.db`, `ctl.sock`, `serve.lock`, `sessions/`). Standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables are respected.
+State is stored under `~/.local/share/twitty/` (`twitty.db`, `ctl.sock`, `serve.lock`, `sessions/`), or `$TWITTY_DATA_DIR` / `$XDG_DATA_HOME/twitty` when set. Standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables are respected.
+
+## Docker
+
+Build and run a lightweight non-root container pinned to the project version (`0.1.0`):
+
+```bash
+cp .env.example .env  # edit proxy or poll interval if needed
+docker compose build
+docker tag twitty:0.1.0 twitty:latest
+docker compose up -d
+
+# Hot-manage the running container via its Unix control socket
+docker compose exec twitty twitty status
+docker compose exec twitty twitty login main
+docker compose exec twitty twitty channel add tg-main --kind telegram --config-file /data/tg.json
+docker compose logs -f twitty
+```
+
+To upgrade or roll back versions, build/tag the desired version image and update `TWITTY_VERSION` in `.env`, then run `docker compose up -d`.
 
 ## Architecture
 

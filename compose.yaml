@@ -1,0 +1,38 @@
+services:
+  twitty:
+    image: twitty:${TWITTY_VERSION:-0.1.0}
+    build:
+      context: .
+      args:
+        VERSION: ${TWITTY_VERSION:-0.1.0}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.14-slim}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
+    container_name: twitty
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    command: ["serve", "--poll-interval", "${TWITTY_POLL_INTERVAL:-30}"]
+    environment:
+      TWITTY_DATA_DIR: /data
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - twitty-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+
+volumes:
+  twitty-data:
