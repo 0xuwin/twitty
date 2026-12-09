@@ -81,3 +81,7 @@ To upgrade or roll back versions, build/tag the desired version image and update
 uv run ruff check src test
 uv run pytest
 ```
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE).

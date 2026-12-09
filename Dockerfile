@@ -12,7 +12,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
@@ -24,7 +24,9 @@ FROM ${PYTHON_IMAGE} AS runtime
 ARG VERSION=0.1.1
 LABEL org.opencontainers.image.title="twitty" \
       org.opencontainers.image.description="Twitter/X tracking and multi-channel notification platform." \
-      org.opencontainers.image.version="${VERSION}"
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.source="https://github.com/0xuwin/twitty"
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     TWITTY_DATA_DIR="/data" \

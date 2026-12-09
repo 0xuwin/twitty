@@ -3,6 +3,8 @@ name = "twitty"
 version = "0.1.1"
 description = "Twitter/X tracking and multi-channel notification platform."
 readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = [
     "typer>=0.20",
