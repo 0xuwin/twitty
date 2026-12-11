@@ -136,11 +136,20 @@ class DiscordSubservice:
         self._ready = asyncio.Event()
         self._sem = asyncio.Semaphore(_MAX_DELIVERY_CONCURRENCY)
 
+    async def wait_ready(self, timeout: float = 15.0) -> bool:
+        if self._ready.is_set():
+            return True
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=timeout)
+            return True
+        except TimeoutError:
+            return False
+
     async def start(self) -> None:
         token = self.config.get("token")
         if not token:
             raise RuntimeError(f"discord channel '{self.name}' missing config key 'token'")
-        self._ready = asyncio.Event()
+        self._ready.clear()
         bot = discord.Client(
             intents=discord.Intents(guilds=True, messages=True),
             proxy=resolve_proxy(self.config, allow_all_proxy=False),
@@ -158,6 +167,7 @@ class DiscordSubservice:
                     log.exception("failed to fetch discord application owner")
                 await tree.sync()
                 self._ready.set()
+            self.core.stats.record_channel_ok(self.name)
             log.info("discord channel '%s' online as %s", self.name, bot.user)
 
         self._bot = bot
@@ -180,6 +190,7 @@ class DiscordSubservice:
             await self.stop()
 
     async def stop(self) -> None:
+        self._ready.clear()
         if self._unsub:
             self._unsub()
             self._unsub = None

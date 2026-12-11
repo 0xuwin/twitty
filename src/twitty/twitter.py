@@ -23,6 +23,7 @@ _ONDEMAND_TIMEOUT = 15.0
 _TX_CACHE_TTL = 600.0
 _TX_CACHE_MAX = 16
 _PATCHED = False
+_HTTPCORE_PATCHED = False
 _TX_ASSET_CACHE: dict[str, tuple[float, str]] = {}  # url -> (monotonic_ts, js_text)
 
 
@@ -148,7 +149,47 @@ async def _fetch_xweb_tx_js(session, html: str) -> str | None:
     return await _cached_get_text(session, f"{base}/assets/{m_tx.group(1)}")
 
 
+def apply_httpcore_proxy_patch() -> None:
+    """Close failed HTTP CONNECT tunnel sockets on start_tls errors so httpcore never leaks pool slots."""
+    global _HTTPCORE_PATCHED
+    if _HTTPCORE_PATCHED:
+        return
+    from httpcore._async.http_proxy import AsyncTunnelHTTPConnection
+    from httpcore._sync.http_proxy import TunnelHTTPConnection
+
+    orig_async = AsyncTunnelHTTPConnection.handle_async_request
+
+    async def _safe_async_handle(self, request):
+        try:
+            return await orig_async(self, request)
+        except BaseException:
+            if not self._connected:
+                try:
+                    await self._connection.aclose()
+                except Exception:
+                    pass
+            raise
+
+    orig_sync = TunnelHTTPConnection.handle_request
+
+    def _safe_sync_handle(self, request):
+        try:
+            return orig_sync(self, request)
+        except BaseException:
+            if not self._connected:
+                try:
+                    self._connection.close()
+                except Exception:
+                    pass
+            raise
+
+    AsyncTunnelHTTPConnection.handle_async_request = _safe_async_handle
+    TunnelHTTPConnection.handle_request = _safe_sync_handle
+    _HTTPCORE_PATCHED = True
+
+
 def apply_tweety_patches() -> None:
+    apply_httpcore_proxy_patch()
     global _PATCHED
     if _PATCHED:
         return
@@ -371,6 +412,33 @@ class TwitterClient:
         _TX_ASSET_CACHE.clear()
         if req := getattr(self._app, "request", None):
             req._transaction = None
+
+    async def reset_session(self) -> None:
+        """Invalidate transaction keys and recycle tweety's httpx.AsyncClient connection pool."""
+        self.reset_transaction()
+        req = getattr(self._app, "request", None)
+        if req is None:
+            return
+        lock = getattr(req, "_twitty_init_lock", None)
+        if lock is None:
+            lock = req._twitty_init_lock = asyncio.Lock()
+        async with lock:
+            old = getattr(req, "_session", None)
+            if old is None:
+                return
+            import httpx
+
+            req._session = httpx.AsyncClient(
+                headers=dict(old.headers),
+                cookies=old.cookies,
+                http2=True,
+                timeout=old.timeout,
+                follow_redirects=old.follow_redirects,
+            )
+        try:
+            await old.aclose()
+        except Exception:
+            pass
 
     async def call(self, method: str, *args):
         from tweety.exceptions import TwitterError as _TweetyErr

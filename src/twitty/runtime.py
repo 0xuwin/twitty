@@ -22,6 +22,7 @@ from .twitter import AccountManager
 log = setup_logger("twitty.runtime")
 
 MONITOR_INTERVAL = 30.0
+CHANNEL_READY_TIMEOUT = 15.0
 HEALTHY_UPTIME = 60.0
 MAX_CONSECUTIVE_FAILURES = 5
 BASE_BACKOFF = 30.0
@@ -177,6 +178,27 @@ class Registry:
                 raise
 
         e.task = asyncio.create_task(_runner(), name=f"subservice:{name}")
+
+    async def wait_ready(self, name: str, timeout: float = CHANNEL_READY_TIMEOUT) -> bool:
+        """Wait for a started subservice to signal readiness, aborting early if its task exits."""
+        if (e := self._entries.get(name)) is None or e.task is None:
+            return False
+        wait_fn = getattr(e.service, "wait_ready", None)
+        if wait_fn is None:
+            return not e.task.done()
+        ready_t = asyncio.create_task(wait_fn(timeout))
+        try:
+            done, _ = await asyncio.wait({ready_t, e.task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if ready_t in done and not ready_t.cancelled():
+                return bool(ready_t.result())
+            return False
+        finally:
+            if not ready_t.done():
+                ready_t.cancel()
+                try:
+                    await ready_t
+                except asyncio.CancelledError, Exception:
+                    pass
 
     async def stop(self, name: str) -> None:
         if (e := self._entries.get(name)) is None:
@@ -402,15 +424,24 @@ class Supervisor:
 
         try:
             accounts = await self.core.accounts.load_all()
-            self._feed = NotificationsFeed(self.core, self.poll_interval)
-            self._feed.start() if accounts else log.warning("no logged-in twitter accounts; run `twitty login` first")
             channels = self.store.channel_list()
+            started_channels: list[str] = []
             for c in channels:
                 if only_channels is not None and c["name"] not in only_channels:
                     continue
                 self._instantiate_channel(c["name"])
                 if c["enabled"]:
                     await self.registry.start(c["name"])
+                    started_channels.append(c["name"])
+            if started_channels:
+                # Wait for channels to subscribe to EventBus before polling so startup tweets are not dropped.
+                ready_states = await asyncio.gather(
+                    *(self.registry.wait_ready(n, CHANNEL_READY_TIMEOUT) for n in started_channels)
+                )
+                if not_ready := [n for n, ok in zip(started_channels, ready_states, strict=True) if not ok]:
+                    log.warning("starting feed before channel(s) reported ready: %s", not_ready)
+            self._feed = NotificationsFeed(self.core, self.poll_interval)
+            self._feed.start() if accounts else log.warning("no logged-in twitter accounts; run `twitty login` first")
             log.info("serve up: accounts=%s channels=%s running=%s", accounts, [c["name"] for c in channels], self.registry.running())
             while not stop_event.is_set():
                 try:

@@ -11,13 +11,24 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from .db import Store, Subscription, norm_target, setup_logger
+from .db import Store, Subscription, format_error, norm_target, setup_logger
 from .twitter import AccountManager, Tweet, TwitterClient, TwitterError
 
 log = setup_logger("twitty.engine")
 _POLL_TIMEOUT = 45.0
 _HYDRATE_TIMEOUT = 8.0
 _HYDRATE_CONCURRENCY = 3
+
+
+def _is_pool_timeout(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ == "PoolTimeout":
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 @dataclass(slots=True)
@@ -34,18 +45,37 @@ class HealthStats:
     started_at: float = field(default_factory=time.monotonic)
     account_polls_ok: dict[str, str] = field(default_factory=dict)
     account_last_err: dict[str, str] = field(default_factory=dict)
+    account_error_streak: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     account_emitted: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    channel_last_ok: dict[str, str] = field(default_factory=dict)
+    channel_last_err: dict[str, str] = field(default_factory=dict)
+    channel_error_streak: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     channel_delivered: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     channel_failed: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     def record_poll_ok(self, account: str, emitted: int) -> None:
-        self.account_polls_ok[account] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.account_polls_ok[account] = self._now_iso()
         self.account_last_err.pop(account, None)
+        self.account_error_streak[account] = 0
         if emitted:
             self.account_emitted[account] += emitted
 
     def record_poll_err(self, account: str, err: str) -> None:
         self.account_last_err[account] = err
+        self.account_error_streak[account] += 1
+
+    def record_channel_ok(self, channel: str) -> None:
+        self.channel_last_ok[channel] = self._now_iso()
+        self.channel_last_err.pop(channel, None)
+        self.channel_error_streak[channel] = 0
+
+    def record_channel_err(self, channel: str, err: str) -> None:
+        self.channel_last_err[channel] = err
+        self.channel_error_streak[channel] += 1
 
     def record_delivery(self, channel: str, *, ok: bool) -> None:
         (self.channel_delivered if ok else self.channel_failed)[channel] += 1
@@ -57,9 +87,18 @@ class HealthStats:
                 acct: {
                     "last_ok": self.account_polls_ok.get(acct),
                     "last_error": self.account_last_err.get(acct),
+                    "error_streak": self.account_error_streak.get(acct, 0),
                     "emitted": self.account_emitted.get(acct, 0),
                 }
                 for acct in sorted(set(self.account_polls_ok) | set(self.account_last_err) | set(self.account_emitted))
+            },
+            "channels": {
+                ch: {
+                    "last_ok": self.channel_last_ok.get(ch),
+                    "last_error": self.channel_last_err.get(ch),
+                    "error_streak": self.channel_error_streak.get(ch, 0),
+                }
+                for ch in sorted(set(self.channel_last_ok) | set(self.channel_last_err))
             },
             "deliveries": {
                 ch: {"ok": self.channel_delivered.get(ch, 0), "failed": self.channel_failed.get(ch, 0)}
@@ -323,9 +362,9 @@ class NotificationsFeed:
                 raise
             except Exception as exc:
                 consecutive_errors += 1
-                self.core.stats.record_poll_err(account_name, str(exc))
-                if consecutive_errors >= 2:
-                    client.reset_transaction()
+                self.core.stats.record_poll_err(account_name, format_error(exc))
+                if consecutive_errors >= 2 or _is_pool_timeout(exc):
+                    await client.reset_session()
                 sleep_for = min(self.poll_interval * (2 ** min(consecutive_errors, 4)), 300.0) + random.uniform(0.0, 2.0)
                 log.exception(
                     "notifications poll failed for account '%s' (streak=%d, retry in %.1fs)",

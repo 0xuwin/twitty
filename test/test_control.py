@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from twitty.channels.common import retry_async
-from twitty.engine import EventBus, NewTweets
+from twitty.engine import EventBus, HealthStats, NewTweets
 from twitty.runtime import (
     MAX_CONSECUTIVE_FAILURES,
     ControlServer,
@@ -132,13 +132,24 @@ class TestEventBus:
 
 
 class _DummyService:
-    def __init__(self, name: str, *, fail: bool = False):
-        self.name, self.fail, self.stopped = name, fail, False
+    def __init__(self, name: str, *, fail: bool = False, ready_delay: float = 0.0):
+        self.name, self.fail, self.ready_delay, self.stopped = name, fail, ready_delay, False
+        self._ready = asyncio.Event()
 
     async def start(self) -> None:
+        if self.ready_delay:
+            await asyncio.sleep(self.ready_delay)
         if self.fail:
             raise RuntimeError("crash")
+        self._ready.set()
         await asyncio.sleep(3600)
+
+    async def wait_ready(self, timeout: float = 15.0) -> bool:
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=timeout)
+            return True
+        except TimeoutError:
+            return False
 
     async def stop(self) -> None:
         self.stopped = True
@@ -228,3 +239,29 @@ class TestRegistryAndLock:
             max_retry_after=30.0,
         )
         assert ok is False and calls == 1
+
+    async def test_registry_wait_ready_and_health_error_streaks(self):
+        reg = Registry()
+        reg.register(_DummyService("slow_ok", ready_delay=0.02))
+        reg.register(_DummyService("fast_fail", fail=True, ready_delay=0.01))
+        await reg.start("slow_ok")
+        await reg.start("fast_fail")
+        try:
+            assert await reg.wait_ready("slow_ok", timeout=2.0) is True
+            # Crashed service aborts wait_ready immediately instead of waiting full timeout
+            assert await reg.wait_ready("fast_fail", timeout=5.0) is False
+        finally:
+            await reg.stop_all()
+
+        stats = HealthStats()
+        stats.record_poll_err("main", "PoolTimeout")
+        stats.record_poll_err("main", "PoolTimeout")
+        stats.record_channel_err("tg", "ReadTimeout")
+        snap = stats.snapshot()
+        assert snap["polls"]["main"]["error_streak"] == 2
+        assert snap["channels"]["tg"]["error_streak"] == 1
+        stats.record_poll_ok("main", 1)
+        stats.record_channel_ok("tg")
+        snap2 = stats.snapshot()
+        assert snap2["polls"]["main"]["error_streak"] == 0 and snap2["polls"]["main"]["last_error"] is None
+        assert snap2["channels"]["tg"]["error_streak"] == 0 and snap2["channels"]["tg"]["last_error"] is None

@@ -1,10 +1,10 @@
 services:
   twitty:
-    image: twitty:${TWITTY_VERSION:-0.1.1}
+    image: twitty:${TWITTY_VERSION:-0.1.2}
     build:
       context: .
       args:
-        VERSION: ${TWITTY_VERSION:-0.1.1}
+        VERSION: ${TWITTY_VERSION:-0.1.2}
         PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.14-slim}
         HTTP_PROXY: ${HTTP_PROXY:-}
         HTTPS_PROXY: ${HTTPS_PROXY:-}

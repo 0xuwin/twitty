@@ -57,6 +57,12 @@ def norm_target(target: str) -> str:
     return target.strip().lstrip("@").lower()
 
 
+def format_error(exc: BaseException) -> str:
+    """Format exceptions so empty-message timeouts (e.g. httpx.ReadTimeout/PoolTimeout) keep their type name."""
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 @dataclass(slots=True)
 class Subscription:
     id: int

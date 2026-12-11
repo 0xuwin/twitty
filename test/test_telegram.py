@@ -12,6 +12,7 @@ from twitty.channels.telegram.service import (
     TelegramAccessPolicy,
     TelegramAPIError,
     TelegramSubservice,
+    _fmt_exc,
     parse_tg_command,
     redact_telegram_secret,
 )
@@ -328,5 +329,79 @@ class TestTelegramServiceWorkflows:
             assert ok is True
             # sendMessage was NOT duplicated when sendMediaGroup retried after 429
             assert calls == ["sendMessage", "sendMediaGroup", "sendMediaGroup"]
+        finally:
+            store.close()
+
+    async def test_startup_getme_retry_and_poll_pool_timeout_recycles_client(self, tmp_path: Path, monkeypatch):
+        import httpx
+
+        assert _fmt_exc(httpx.PoolTimeout("")) == "PoolTimeout"
+        assert _fmt_exc(httpx.ReadTimeout("")) == "ReadTimeout"
+        assert _fmt_exc(RuntimeError("https://api.telegram.org/bot123:SECRET/getMe")) == (
+            "RuntimeError: https://api.telegram.org/bot<REDACTED>/getMe"
+        )
+
+        store = Store(tmp_path / "r.db")
+        store.open()
+        try:
+            core = Core(store, AccountManager(store, tmp_path), EventBus())
+            svc = TelegramSubservice("tg", core, {"token": "123:SECRET"})
+
+            resets = 0
+            orig_reset = svc._reset_client
+
+            async def track_reset(expected=None):
+                nonlocal resets
+                resets += 1
+                await orig_reset(expected=expected)
+
+            svc._reset_client = track_reset  # type: ignore[method-assign]
+
+            async def fast_sleep(_delay: float) -> None:
+                return None
+
+            monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+            getme_calls = 0
+            poll_calls = 0
+            poll_recovered = asyncio.Event()
+
+            async def fake_api(method: str, payload=None, *, timeout: float = 15.0):
+                nonlocal getme_calls, poll_calls
+                if method == "getMe":
+                    getme_calls += 1
+                    if getme_calls == 1:
+                        raise httpx.ReadTimeout("")
+                    return {"id": 1, "username": "twitty_bot"}
+                if method == "setMyCommands":
+                    return True
+                if method == "getUpdates":
+                    poll_calls += 1
+                    if poll_calls == 1:
+                        raise httpx.PoolTimeout("")
+                    if poll_calls == 2:
+                        return []
+                    poll_recovered.set()
+                    await svc._stop_event.wait()
+                    return []
+                return {}
+
+            svc._api = fake_api  # type: ignore[method-assign]
+            from twitty.runtime import Registry
+
+            reg = Registry()
+            reg.register(svc)
+            await reg.start("tg")
+            # Calling wait_ready immediately after start (before start() executes) must not orphan _ready Event
+            assert await reg.wait_ready("tg", timeout=2.0) is True
+            await asyncio.wait_for(poll_recovered.wait(), timeout=2.0)
+            await reg.stop_all()
+
+            assert getme_calls == 2
+            assert poll_calls >= 2
+            assert resets >= 2  # 1 on startup ReadTimeout + 1 on poll PoolTimeout
+            snap = core.stats.snapshot()
+            assert snap["channels"]["tg"]["error_streak"] == 0
+            assert snap["channels"]["tg"]["last_ok"] is not None
         finally:
             store.close()

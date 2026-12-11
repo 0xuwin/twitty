@@ -19,6 +19,7 @@ from twitty.twitter import (
     _fetch_xweb_tx_js,
     _parse_tweet,
     _session_path,
+    apply_httpcore_proxy_patch,
     apply_tweety_patches,
 )
 
@@ -234,3 +235,50 @@ class TestCompatOndemandExtraction:
             assert existing_file.read_bytes() == b"good-session-bytes"
         finally:
             store.close()
+
+    async def test_httpcore_proxy_patch_closes_failed_tunnel_and_reset_session_recycles_client(self):
+        import httpcore
+        import httpx
+        from httpcore._async.http_proxy import AsyncTunnelHTTPConnection
+
+        apply_httpcore_proxy_patch()
+
+        closed = False
+
+        class _FakeStream:
+            async def start_tls(self, **kwargs):
+                raise httpcore.ConnectError("tls handshake failed")
+
+        class _FakeInnerConn:
+            async def handle_async_request(self, request):
+                return SimpleNamespace(status=200, extensions={"network_stream": _FakeStream()})
+
+            async def aclose(self):
+                nonlocal closed
+                closed = True
+
+            def is_closed(self) -> bool:
+                return closed
+
+        tunnel = AsyncTunnelHTTPConnection(
+            proxy_origin=httpcore.Origin(b"http", b"127.0.0.1", 17897),
+            remote_origin=httpcore.Origin(b"https", b"api.telegram.org", 443),
+        )
+        tunnel._connection = _FakeInnerConn()  # type: ignore[assignment]
+        req = httpcore.Request(b"GET", "https://api.telegram.org/bot/getMe")
+        with pytest.raises(httpcore.ConnectError):
+            await tunnel.handle_async_request(req)
+        assert closed is True and tunnel.is_closed() is True
+
+        # reset_session replaces tweety's httpx.AsyncClient while preserving headers/cookies and closing old pool
+        old_client = httpx.AsyncClient(headers={"x-test": "1"}, cookies={"auth_token": "tok"}, timeout=12.0)
+        fake_req = SimpleNamespace(_transaction=object(), _session=old_client)
+        tw_client = object.__new__(TwitterClient)
+        tw_client._app = SimpleNamespace(request=fake_req)
+        await tw_client.reset_session()
+        assert fake_req._transaction is None
+        assert fake_req._session is not old_client
+        assert old_client.is_closed is True
+        assert fake_req._session.headers.get("x-test") == "1"
+        assert fake_req._session.cookies.get("auth_token") == "tok"
+        await fake_req._session.aclose()

@@ -11,7 +11,9 @@ from typing import Any
 
 import httpx
 
+from ...db import format_error
 from ...engine import Core, NewTweets, setup_logger
+from ...twitter import apply_httpcore_proxy_patch
 from ..common import fanout, resolve_proxy, retry_async, route_tweets
 from .render import (
     TelegramPayload,
@@ -24,6 +26,10 @@ _SECRET_RE = re.compile(r"bot\d+:[^/\s'\"<>]+")
 
 def redact_telegram_secret(text: str) -> str:
     return _SECRET_RE.sub("bot<REDACTED>", text)
+
+
+def _fmt_exc(exc: BaseException) -> str:
+    return redact_telegram_secret(format_error(exc))
 
 
 class _SecretFilter(logging.Filter):
@@ -111,9 +117,37 @@ class TelegramSubservice:
         self._bot_username: str | None = None
         self._base_url = ""
         self._unsub = None
+        self._ready = asyncio.Event()
         self._stop_event = asyncio.Event()
+        self._client_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task] = set()
         self._sem = asyncio.Semaphore(_MAX_DELIVERY_CONCURRENCY)
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(proxy=resolve_proxy(self.config), timeout=httpx.Timeout(45.0, connect=10.0))
+
+    async def _reset_client(self, expected: httpx.AsyncClient | None = None) -> None:
+        async with self._client_lock:
+            if self._stop_event.is_set():
+                return
+            if expected is not None and self._client is not expected:
+                return
+            old = self._client
+            self._client = self._new_client()
+        if old is not None:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
+
+    async def wait_ready(self, timeout: float = 15.0) -> bool:
+        if self._ready.is_set():
+            return True
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=timeout)
+            return True
+        except TimeoutError:
+            return False
 
     async def _api(self, method: str, payload: dict[str, Any] | None = None, *, timeout: float = 15.0) -> Any:
         assert self._client is not None
@@ -135,20 +169,38 @@ class TelegramSubservice:
         token = str(self.config.get("token") or "").strip()
         if not token:
             raise RuntimeError(f"telegram channel '{self.name}' missing config key 'token'")
+        apply_httpcore_proxy_patch()
         self._base_url = f"https://api.telegram.org/bot{token}"
-        self._stop_event = asyncio.Event()
-        self._client = httpx.AsyncClient(proxy=resolve_proxy(self.config), timeout=httpx.Timeout(45.0, connect=10.0))
+        self._ready.clear()
+        self._stop_event.clear()
+        self._client = self._new_client()
         try:
-            me = await self._api("getMe")
+            me: dict[str, Any] | None = None
+            for attempt in range(1, 4):
+                try:
+                    me = await self._api("getMe")
+                    break
+                except (httpx.HTTPError, TimeoutError) as exc:
+                    err_text = _fmt_exc(exc)
+                    self.core.stats.record_channel_err(self.name, err_text)
+                    if attempt >= 3 or self._stop_event.is_set():
+                        raise
+                    log.warning("telegram startup getMe failed for '%s' (%d/3): %s", self.name, attempt, err_text)
+                    await self._reset_client()
+                    await asyncio.sleep(2.0 * attempt)
+            assert me is not None
             self._bot_id, self._bot_username = int(me["id"]), me.get("username")
             await self._register_commands()
             self._unsub = self.core.events.subscribe(NewTweets, self._on_new_tweets)
+            self.core.stats.record_channel_ok(self.name)
+            self._ready.set()
             log.info("telegram channel '%s' online as @%s", self.name, self._bot_username)
             await self._poll_loop()
         finally:
             await self.stop()
 
     async def stop(self) -> None:
+        self._ready.clear()
         self._stop_event.set()
         if self._unsub:
             self._unsub()
@@ -186,14 +238,15 @@ class TelegramSubservice:
             log.warning("failed to register telegram bot commands for '%s'", self.name)
 
     async def _poll_loop(self) -> None:
-        offset, backoff = None, 3.0
+        offset, backoff, consecutive_errors = None, 3.0, 0
         while not self._stop_event.is_set():
             try:
                 params: dict[str, Any] = {"timeout": _POLL_TIMEOUT, "allowed_updates": ["message", "my_chat_member"]}
                 if offset is not None:
                     params["offset"] = offset
                 updates = await self._api("getUpdates", params, timeout=_POLL_TIMEOUT + 10.0)
-                backoff = 3.0
+                backoff, consecutive_errors = 3.0, 0
+                self.core.stats.record_channel_ok(self.name)
                 for upd in updates or ():
                     offset = int(upd["update_id"]) + 1
                     if msg := upd.get("message"):
@@ -207,7 +260,17 @@ class TelegramSubservice:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.warning("telegram poll error for '%s': %s (retrying in %.0fs)", self.name, redact_telegram_secret(str(exc)), backoff)
+                consecutive_errors += 1
+                err_text = _fmt_exc(exc)
+                self.core.stats.record_channel_err(self.name, err_text)
+                if isinstance(exc, httpx.PoolTimeout) or consecutive_errors >= 3:
+                    log.warning(
+                        "telegram poll error for '%s' (streak=%d): %s; recycling HTTP client (retrying in %.0fs)",
+                        self.name, consecutive_errors, err_text, backoff,
+                    )
+                    await self._reset_client(expected=self._client)
+                else:
+                    log.warning("telegram poll error for '%s': %s (retrying in %.0fs)", self.name, err_text, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
 
@@ -218,7 +281,7 @@ class TelegramSubservice:
         try:
             await self._api("sendMessage", payload)
         except Exception as exc:
-            log.warning("telegram reply failed in %s: %s", chat_id, redact_telegram_secret(str(exc)))
+            log.warning("telegram reply failed in %s: %s", chat_id, _fmt_exc(exc))
 
     async def _handle_message(self, msg: dict[str, Any]) -> None:
         chat, sender = msg.get("chat") or {}, msg.get("from") or {}
@@ -519,8 +582,12 @@ class TelegramSubservice:
                     text_sent = True
 
         async def _send_with_fallback() -> None:
+            client_used = self._client
             try:
                 await _send()
+            except httpx.PoolTimeout:
+                await self._reset_client(expected=client_used)
+                raise
             except TelegramAPIError as e:
                 if e.status_code == 400 and payload.photos and not text_sent:
                     log.warning("telegram media send failed for %s (%s); falling back to text", chat_id, e.description)
@@ -533,7 +600,7 @@ class TelegramSubservice:
             retry_on=(TelegramAPIError, httpx.HTTPError, TimeoutError),
             retry_after_fn=lambda e: e.retry_after if isinstance(e, TelegramAPIError) else None,
             on_retry=lambda n, e, d: log.warning(
-                "telegram deliver to %s failed (%d/3): %s (retry in %.1fs)", chat_id, n, redact_telegram_secret(str(e)), d
+                "telegram deliver to %s failed (%d/3): %s (retry in %.1fs)", chat_id, n, _fmt_exc(e), d
             ),
         )
         if not ok:
