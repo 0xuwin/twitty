@@ -405,3 +405,88 @@ class TestTelegramServiceWorkflows:
             assert snap["channels"]["tg"]["last_ok"] is not None
         finally:
             store.close()
+
+    async def test_edited_tweet_updates_telegram_text_and_photo_in_place_with_fallback(self, tmp_path: Path):
+        store = Store(tmp_path / "edit.db")
+        store.open()
+        try:
+            core = Core(store, AccountManager(store, tmp_path), EventBus())
+            svc = TelegramSubservice("tg", core, {"token": "tok"})
+            svc._client = object()
+
+            calls: list[tuple[str, dict]] = []
+            next_mid = 100
+            edit_err: TelegramAPIError | None = None
+            fail_photo_400 = False
+            edit_429_once = False
+
+            async def fake_api(method: str, payload=None, *, timeout: float = 15.0):
+                nonlocal next_mid, edit_429_once
+                calls.append((method, dict(payload or {})))
+                if method == "sendPhoto" and fail_photo_400:
+                    raise TelegramAPIError(method, "Bad Request: failed to get HTTP URL content", status_code=400)
+                if method == "editMessageText" and edit_429_once:
+                    edit_429_once = False
+                    raise TelegramAPIError(method, "Too Many Requests", status_code=429, retry_after=0.01)
+                if method == "editMessageText" and edit_err is not None:
+                    raise edit_err
+                if method in ("sendMessage", "sendPhoto"):
+                    next_mid += 1
+                    return {"message_id": next_mid}
+                return {"message_id": int((payload or {}).get("message_id", 0))}
+
+            svc._api = fake_api  # type: ignore[method-assign]
+
+            # 1. Text -> edit in place with transient 429 retry (never duplicates sendMessage)
+            edit_429_once = True
+            assert await svc._send_payload("-1001", None, "10", TelegramPayload(text="v1", mode="text"), root_tweet_id="10") is True
+            assert await svc._send_payload("-1001", None, "11", TelegramPayload(text="v2", mode="text"), root_tweet_id="10") is True
+            assert [m for m, _ in calls] == ["sendMessage", "editMessageText", "editMessageText"]
+            assert calls[-1][1]["message_id"] == 101 and calls[-1][1]["text"] == "v2"
+
+            # 2. "message is not modified" 400 succeeds cleanly without sending a duplicate
+            edit_err = TelegramAPIError("editMessageText", "Bad Request: message is not modified", status_code=400)
+            calls.clear()
+            assert await svc._send_payload("-1001", None, "11b", TelegramPayload(text="v2", mode="text"), root_tweet_id="10") is True
+            assert [m for m, _ in calls] == ["editMessageText"]
+
+            # 3. Deleted original message (400) falls back to fresh sendMessage and updates mapping
+            edit_err = TelegramAPIError("editMessageText", "Bad Request: message to edit not found", status_code=400)
+            calls.clear()
+            assert await svc._send_payload("-1001", None, "12", TelegramPayload(text="v3", mode="text"), root_tweet_id="10") is True
+            assert [m for m, _ in calls] == ["editMessageText", "sendMessage"]
+            assert store.delivery_get("tg", "-1001", "10") == ("102", "text")
+
+            # 4. text -> album does NOT drop album photos (sends fresh album)
+            edit_err = None
+            calls.clear()
+            alb = TelegramPayload(text="now album", photos=["https://pbs/1.jpg", "https://pbs/2.jpg"], mode="album")
+            assert await svc._send_payload("-1001", None, "13", alb, root_tweet_id="10") is True
+            assert [m for m, _ in calls] == ["sendMessage", "sendMediaGroup"]
+            assert store.delivery_get("tg", "-1001", "10") == ("103", "album")
+
+            # 5. album -> album edits text in place without re-sending sendMediaGroup
+            calls.clear()
+            alb2 = TelegramPayload(text="album edited", photos=["https://pbs/1.jpg", "https://pbs/2.jpg"], mode="album")
+            assert await svc._send_payload("-1001", None, "14", alb2, root_tweet_id="10") is True
+            assert [m for m, _ in calls] == ["editMessageText"]
+            assert calls[0][1]["message_id"] == 103 and store.delivery_get("tg", "-1001", "10") == ("103", "album")
+
+            # 6. Single-photo -> edit caption in place via editMessageCaption
+            calls.clear()
+            ph1 = TelegramPayload(text="cap v1", photos=["https://pbs/1.jpg"], mode="photo")
+            ph2 = TelegramPayload(text="cap v2", photos=["https://pbs/1.jpg"], mode="photo")
+            assert await svc._send_payload("-1001", None, "20", ph1, root_tweet_id="20") is True
+            assert await svc._send_payload("-1001", None, "21", ph2, root_tweet_id="20") is True
+            assert [m for m, _ in calls] == ["sendPhoto", "editMessageCaption"]
+            assert calls[1][1]["caption"] == "cap v2"
+
+            # 7. Repeated sendPhoto 400 fallback edits the prior fallback text message instead of duplicating
+            fail_photo_400 = True
+            calls.clear()
+            assert await svc._send_payload("-1001", None, "30", ph1, root_tweet_id="30") is True
+            assert await svc._send_payload("-1001", None, "31", ph2, root_tweet_id="30") is True
+            assert [m for m, _ in calls] == ["sendPhoto", "sendMessage", "sendPhoto", "editMessageText"]
+            assert calls[-1][1]["message_id"] == 105 and calls[-1][1]["text"] == "cap v2"
+        finally:
+            store.close()

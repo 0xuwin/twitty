@@ -32,7 +32,16 @@ _SCHEMA = (
     "latest_tweet TEXT NOT NULL, PRIMARY KEY (target, account_name));"
     "CREATE TABLE IF NOT EXISTS seen_tweet (tweet_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);"
     "CREATE INDEX IF NOT EXISTS idx_seen_tweet_at ON seen_tweet(seen_at DESC);"
+    "CREATE TABLE IF NOT EXISTS delivered_message ("
+    "channel_name TEXT NOT NULL, dest_key TEXT NOT NULL, root_tweet_id TEXT NOT NULL, "
+    "message_id TEXT NOT NULL, mode TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, "
+    "PRIMARY KEY (channel_name, dest_key, root_tweet_id));"
+    "CREATE INDEX IF NOT EXISTS idx_delivered_updated ON delivered_message(updated_at DESC);"
 )
+
+_DELIVERY_TTL_NS = 48 * 3600 * 1_000_000_000
+_DELIVERY_MAX_ROWS = 5000
+_DELIVERY_PRUNE_INTERVAL = 3600.0
 
 
 def setup_logger(name: str = "twitty", level: int = logging.INFO) -> logging.Logger:
@@ -90,6 +99,7 @@ class Store:
         self._conn: sqlite3.Connection | None = None
         self._subs: list[Subscription] = []
         self._watermarks: dict[tuple[str, str], str] = {}
+        self._last_delivery_prune: float = 0.0
 
     def __enter__(self) -> Store:
         self.open()
@@ -128,6 +138,7 @@ class Store:
             (r["target"], r["account_name"]): r["latest_tweet"]
             for r in conn.execute("SELECT target, account_name, latest_tweet FROM watermark")
         }
+        self.prune_deliveries()
 
     def close(self) -> None:
         if self._conn is not None:
@@ -191,6 +202,7 @@ class Store:
         with self.conn:
             self.conn.execute("DELETE FROM channel WHERE name = ?", (name,))
             self.conn.execute("DELETE FROM subscription WHERE channel_name = ?", (name,))
+            self.conn.execute("DELETE FROM delivered_message WHERE channel_name = ?", (name,))
         self._subs = [s for s in self._subs if s.channel_name != name]
 
     def channel_enable(self, name: str, enabled: bool) -> None:
@@ -321,3 +333,55 @@ class Store:
             self.conn.execute("SELECT tweet_id FROM seen_tweet ORDER BY seen_at DESC LIMIT ?", (limit,))
         )
         return [r["tweet_id"] for r in reversed(rows)]
+
+    # --- delivered message mapping (for in-place tweet edit updates) ---
+
+    def delivery_get(self, channel_name: str, dest_key: str, root_tweet_id: str) -> tuple[str, str] | None:
+        row = self.conn.execute(
+            "SELECT message_id, mode FROM delivered_message WHERE channel_name = ? AND dest_key = ? AND root_tweet_id = ?",
+            (channel_name, dest_key, root_tweet_id),
+        ).fetchone()
+        return (row["message_id"], row["mode"]) if row is not None else None
+
+    def delivery_save(
+        self,
+        channel_name: str,
+        dest_key: str,
+        root_tweet_id: str,
+        message_id: str,
+        *,
+        mode: str = "",
+        ttl_ns: int = _DELIVERY_TTL_NS,
+        max_rows: int = _DELIVERY_MAX_ROWS,
+        prune_interval: float = _DELIVERY_PRUNE_INTERVAL,
+    ) -> None:
+        now_ns, now_mono = time.time_ns(), time.monotonic()
+        should_prune = (now_mono - self._last_delivery_prune) >= prune_interval
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO delivered_message (channel_name, dest_key, root_tweet_id, message_id, mode, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(channel_name, dest_key, root_tweet_id) DO UPDATE SET "
+                "message_id = excluded.message_id, mode = excluded.mode, updated_at = excluded.updated_at",
+                (channel_name, dest_key, root_tweet_id, message_id, mode, now_ns),
+            )
+            if should_prune:
+                self._prune_deliveries_in_tx(now_ns, ttl_ns=ttl_ns, max_rows=max_rows)
+        if should_prune:
+            self._last_delivery_prune = now_mono
+
+    def prune_deliveries(self, *, ttl_ns: int = _DELIVERY_TTL_NS, max_rows: int = _DELIVERY_MAX_ROWS) -> None:
+        with self.conn:
+            self._prune_deliveries_in_tx(time.time_ns(), ttl_ns=ttl_ns, max_rows=max_rows)
+        self._last_delivery_prune = time.monotonic()
+
+    def _prune_deliveries_in_tx(self, now_ns: int, *, ttl_ns: int, max_rows: int) -> None:
+        self.conn.execute("DELETE FROM delivered_message WHERE updated_at < ?", (now_ns - ttl_ns,))
+        if max_rows <= 0:
+            self.conn.execute("DELETE FROM delivered_message")
+        else:
+            self.conn.execute(
+                "DELETE FROM delivered_message WHERE rowid NOT IN "
+                "(SELECT rowid FROM delivered_message ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+                (max_rows,),
+            )

@@ -170,6 +170,67 @@ class TestWrapperParsing:
         hydrated = await client.hydrate_long_tweet(tw)
         assert hydrated.text == full_cjk
 
+    async def test_hydrate_check_edit_extracts_initial_tweet_id(self):
+        edited_notif = _parse_tweet(_raw_tweet("802", "fixed typo"))
+        assert edited_notif.edit_root_id == "802"
+        client = object.__new__(TwitterClient)
+
+        async def fake_call(method: str, *args):
+            assert method == "tweet_detail" and args == ("802",)
+            det = _raw_tweet("802", "fixed typo")
+            det.edit_control = SimpleNamespace(tweet_ids=["800", "801", "802"])
+            return det
+
+        client.call = fake_call
+        hydrated = await client.hydrate_long_tweet(edited_notif, check_edit=True)
+        assert hydrated.root_id == "800" and hydrated.edit_root_id == "800"
+
+        # Already-known root_id skips redundant tweet_detail call
+        called = False
+
+        async def fail_if_called(method: str, *args):
+            nonlocal called
+            called = True
+            raise AssertionError("should not call tweet_detail when root_id is already populated")
+
+        client.call = fail_if_called
+        await client.hydrate_long_tweet(hydrated, check_edit=True)
+        assert called is False
+
+    async def test_retweet_hydration_never_inherits_retweeted_root_id_and_extracts_ext_edit_control(self):
+        # 1. Long retweet of @bob's tweet (200) must keep retweet's own edit_root_id (201), never "200"
+        bob_orig = _raw_tweet("200", ("a" * 260) + "…", author=_raw_user("2", "bob", "Bob"))
+        alice_rt = _raw_tweet(
+            "201", "RT @bob: ...", author=_raw_user("1", "alice", "Alice"),
+            is_retweet=True, retweeted_tweet=bob_orig,
+        )
+        alice_rt.edit_control = SimpleNamespace(tweet_ids=["200"])  # simulates tweety nested-dict leakage
+        rt_tw = _parse_tweet(alice_rt)
+        assert rt_tw.is_retweet is True and rt_tw.root_id is None and rt_tw.edit_root_id == "201"
+
+        client = object.__new__(TwitterClient)
+
+        async def fake_detail(method: str, *args):
+            assert method == "tweet_detail" and args == ("200",)
+            det = _raw_tweet("200", "a" * 500, author=_raw_user("2", "bob", "Bob"))
+            det.edit_control = SimpleNamespace(tweet_ids=["200"])
+            return det
+
+        client.call = fake_detail
+        hydrated_rt = await client.hydrate_long_tweet(rt_tw, check_edit=True)
+        assert len(hydrated_rt.text) == 500
+        assert hydrated_rt.root_id is None and hydrated_rt.edit_root_id == "201"
+
+        # 2. v1.1 ext.editControl camelCase works when tid is in editTweetIds, and rejects foreign IDs
+        ext_ok = _raw_tweet(
+            "905", "edited", raw={"ext": {"editControl": {"r": {"ok": {"initial": {"editTweetIds": ["900", "905"]}}}}}}
+        )
+        assert _parse_tweet(ext_ok).edit_root_id == "900"
+        ext_foreign = _raw_tweet(
+            "999", "quoted", raw={"ext": {"editControl": {"r": {"ok": {"initial": {"editTweetIds": ["900", "905"]}}}}}}
+        )
+        assert _parse_tweet(ext_foreign).root_id is None
+
 
 class TestCompatOndemandExtraction:
     def test_legacy_and_two_map_webpack_formats(self):

@@ -135,6 +135,7 @@ class DiscordSubservice:
         self._unsub = None
         self._ready = asyncio.Event()
         self._sem = asyncio.Semaphore(_MAX_DELIVERY_CONCURRENCY)
+        self._dest_locks: dict[str, asyncio.Lock] = {}
 
     async def wait_ready(self, timeout: float = 15.0) -> bool:
         if self._ready.is_set():
@@ -225,6 +226,34 @@ class DiscordSubservice:
             log.warning("discord channel %s unavailable: %s", channel_id, e)
             return None
 
+    async def _deliver_tweet(
+        self, ch, cid: str, dkey: str, tw, payload: RenderedMessage, allowed: discord.AllowedMentions
+    ) -> bool:
+        existing = self.core.store.delivery_get(self.name, dkey, tw.edit_root_id)
+
+        async def _attempt() -> None:
+            nonlocal existing
+            if existing is not None:
+                mid, _ = existing
+                try:
+                    await ch.get_partial_message(int(mid)).edit(
+                        content=payload.content, embeds=payload.embeds, view=payload.view, allowed_mentions=allowed
+                    )
+                    self.core.store.delivery_save(self.name, dkey, tw.edit_root_id, mid)
+                    return
+                except discord.NotFound:
+                    existing = None
+            sent = await ch.send(content=payload.content, embeds=payload.embeds, view=payload.view, allowed_mentions=allowed)
+            if sent is not None and (sid := getattr(sent, "id", None)) is not None:
+                self.core.store.delivery_save(self.name, dkey, tw.edit_root_id, str(sid))
+
+        return await retry_async(
+            _attempt,
+            retry_on=(TimeoutError, discord.HTTPException),
+            retry_after_fn=lambda e: getattr(e, "retry_after", None),
+            on_retry=lambda n, e, d: log.warning("deliver to %s failed (%d/3): %s (retry in %.1fs)", cid, n, e, d),
+        )
+
     async def _on_new_tweets(self, event: NewTweets) -> None:
         if not self._bot:
             return
@@ -232,33 +261,31 @@ class DiscordSubservice:
         cache: dict[tuple[str, str, str | None], RenderedMessage] = {}
 
         async def _deliver_channel(cid: str, items: list[tuple]) -> None:
-            if (ch := await self._resolve_channel(cid)) is None:
-                return
-            guild = getattr(ch, "guild", None)
-            if not self._policy.can_deliver(guild_id=guild.id if guild else None, channel_id=cid):
-                log.warning("skipping delivery to disallowed discord channel %s", cid)
-                return
-            seen_keys: set[tuple[str, str, str | None]] = set()
-            for sub, tweets in items:
-                rid = sub.dest.get("role_id")
-                role = guild.get_role(int(rid)) if (rid and guild) else None
-                mention, tpl = (f"{role.mention} " if role else ""), sub.dest.get("msg")
-                allowed = discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False)
-                for tw in tweets:
-                    key = (tw.id, mention, tpl)
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                    if (payload := cache.get(key)) is None:
-                        payload = cache[key] = render_message(tw, mention=mention, msg_template=tpl)
-                    ok = await retry_async(
-                        lambda p=payload, am=allowed: ch.send(content=p.content, embeds=p.embeds, view=p.view, allowed_mentions=am),
-                        retry_on=(TimeoutError, discord.HTTPException),
-                        retry_after_fn=lambda e: getattr(e, "retry_after", None),
-                        on_retry=lambda n, e, d, c=cid: log.warning("deliver to %s failed (%d/3): %s (retry in %.1fs)", c, n, e, d),
-                    )
-                    self.core.stats.record_delivery(self.name, ok=ok)
-                    if not ok:
-                        log.error("giving up delivering tweet %s to %s", tw.id, cid)
+            async with self._dest_locks.setdefault(cid, asyncio.Lock()):
+                if (ch := await self._resolve_channel(cid)) is None:
+                    return
+                guild = getattr(ch, "guild", None)
+                if not self._policy.can_deliver(guild_id=guild.id if guild else None, channel_id=cid):
+                    log.warning("skipping delivery to disallowed discord channel %s", cid)
+                    return
+                seen_keys: set[tuple[str, str, str | None]] = set()
+                for sub, tweets in items:
+                    rid = sub.dest.get("role_id")
+                    role = guild.get_role(int(rid)) if (rid and guild) else None
+                    mention, tpl = (f"{role.mention} " if role else ""), sub.dest.get("msg")
+                    allowed = discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False)
+                    dkey = f"{cid}:{rid or ''}:{tpl or ''}" if (rid or tpl) else cid
+                    for tw in tweets:
+                        seen_key = (tw.edit_root_id, mention, tpl)
+                        if seen_key in seen_keys:
+                            continue
+                        seen_keys.add(seen_key)
+                        cache_key = (tw.id, mention, tpl)
+                        if (payload := cache.get(cache_key)) is None:
+                            payload = cache[cache_key] = render_message(tw, mention=mention, msg_template=tpl)
+                        ok = await self._deliver_tweet(ch, cid, dkey, tw, payload, allowed)
+                        self.core.stats.record_delivery(self.name, ok=ok)
+                        if not ok:
+                            log.error("giving up delivering tweet %s to %s", tw.id, cid)
 
         await fanout(grouped, _deliver_channel, sem=self._sem, logger=log)

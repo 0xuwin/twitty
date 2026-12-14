@@ -177,3 +177,61 @@ class TestConcurrentDelivery:
             assert all(not am.everyone and not am.users for am in seen_mentions)
         finally:
             store.close()
+
+    async def test_edited_tweet_updates_existing_discord_message_in_place(self, tmp_path: Path):
+        import discord as _discord
+
+        store = Store(tmp_path / "e.db")
+        store.open()
+        try:
+            store.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "101"})
+            store.sub_add(target="alice", account_name="main", channel_name="dc", dest={"channel_id": "101", "msg": "ALT {author}"})
+            core = Core(store, AccountManager(store, tmp_path), EventBus())
+            svc = DiscordSubservice("dc", core, {})
+
+            sends: list[tuple[str | None, str]] = []
+            edits: list[tuple[int, str]] = []
+            next_id = 554
+            fail_not_found = False
+
+            class _FakePartial:
+                def __init__(self, mid: int):
+                    self.mid = mid
+
+                async def edit(self, *, content, embeds, view, allowed_mentions):
+                    if fail_not_found:
+                        raise _discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+                    edits.append((self.mid, embeds[0].description))
+
+            class _FakeChannel:
+                guild = None
+
+                async def send(self, *, content, embeds, view, allowed_mentions):
+                    nonlocal next_id
+                    next_id += 1
+                    sends.append((content, embeds[0].description))
+                    return SimpleNamespace(id=next_id)
+
+                def get_partial_message(self, mid: int):
+                    return _FakePartial(mid)
+
+            svc._bot = SimpleNamespace(get_channel=lambda cid: _FakeChannel() if cid == 101 else None)
+
+            orig = Tweet("100", "v1 typo", _user("1", "alice", "Alice"), "2026-12-14T05:00:00+00:00", "https://x.com/alice/status/100")
+            edited = Tweet("105", "v2 fixed", _user("1", "alice", "Alice"), "2026-12-14T05:01:00+00:00", "https://x.com/alice/status/105", root_id="100")
+
+            await svc._on_new_tweets(NewTweets(target="alice", account_name="main", tweets=[orig]))
+            # Both distinct template subscriptions send separately (no dkey collision)
+            assert sends == [(None, "v1 typo"), ("ALT @alice", "v1 typo")]
+
+            await svc._on_new_tweets(NewTweets(target="alice", account_name="main", tweets=[edited]))
+            assert edits == [(555, "v2 fixed"), (556, "v2 fixed")]
+
+            # If message was deleted in Discord (NotFound), fall back to fresh send and update delivered_message
+            fail_not_found = True
+            edited2 = Tweet("106", "v3 resent", _user("1", "alice", "Alice"), "2026-12-14T05:02:00+00:00", "https://x.com/alice/status/106", root_id="100")
+            await svc._on_new_tweets(NewTweets(target="alice", account_name="main", tweets=[edited2]))
+            assert len(sends) == 4 and sends[-2] == (None, "v3 resent")
+            assert store.delivery_get("dc", "101", "100") == ("557", "")
+        finally:
+            store.close()

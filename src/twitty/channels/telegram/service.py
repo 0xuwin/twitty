@@ -32,6 +32,14 @@ def _fmt_exc(exc: BaseException) -> str:
     return redact_telegram_secret(format_error(exc))
 
 
+def _lpo(preview_url: str | None) -> dict[str, Any]:
+    return (
+        {"url": preview_url, "prefer_large_media": True, "show_above_text": False}
+        if preview_url
+        else {"is_disabled": True}
+    )
+
+
 class _SecretFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         record.msg = redact_telegram_secret(str(record.msg))
@@ -122,6 +130,7 @@ class TelegramSubservice:
         self._client_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task] = set()
         self._sem = asyncio.Semaphore(_MAX_DELIVERY_CONCURRENCY)
+        self._dest_locks: dict[str, asyncio.Lock] = {}
 
     def _new_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(proxy=resolve_proxy(self.config), timeout=httpx.Timeout(45.0, connect=10.0))
@@ -509,65 +518,134 @@ class TelegramSubservice:
 
         async def _deliver_dest(dest_key: tuple[str, str | None], items: list[tuple]) -> None:
             cid, tid = dest_key
-            uname = next((s.dest.get("chat_username") for s, _ in items if s.dest.get("chat_username")), None)
-            if not self._policy.can_deliver(cid, username=uname):
-                log.warning("skipping telegram delivery to disallowed chat %s", cid)
-                return
-            seen_ids: set[str] = set()
-            for _, tweets in items:
-                for tw in tweets:
-                    if tw.id in seen_ids:
-                        continue
-                    seen_ids.add(tw.id)
-                    ok = await self._send_payload(cid, tid, tw.id, payloads[tw.id])
-                    self.core.stats.record_delivery(self.name, ok=ok)
+            dkey = f"{cid}:{tid}" if tid else cid
+            async with self._dest_locks.setdefault(dkey, asyncio.Lock()):
+                uname = next((s.dest.get("chat_username") for s, _ in items if s.dest.get("chat_username")), None)
+                if not self._policy.can_deliver(cid, username=uname):
+                    log.warning("skipping telegram delivery to disallowed chat %s", cid)
+                    return
+                seen_ids: set[str] = set()
+                for _, tweets in items:
+                    for tw in tweets:
+                        if tw.edit_root_id in seen_ids:
+                            continue
+                        seen_ids.add(tw.edit_root_id)
+                        ok = await self._send_payload(cid, tid, tw.id, payloads[tw.id], root_tweet_id=tw.edit_root_id)
+                        self.core.stats.record_delivery(self.name, ok=ok)
 
         await fanout(grouped, _deliver_dest, sem=self._sem, logger=log)
 
-    async def _send_payload(self, chat_id: str, thread_id: str | None, tweet_id: str, payload: TelegramPayload) -> bool:
+    async def _edit_existing(
+        self,
+        chat_id: str,
+        dkey: str,
+        root_id: str,
+        mid: str,
+        prev_mode: str,
+        payload: TelegramPayload,
+        markup: dict[str, Any] | None,
+        *,
+        as_text_only: bool = False,
+    ) -> str:
+        """Attempt in-place Telegram edit. Returns 'edited', 'deleted', or 'mismatch'."""
+        target_mode = "text" if as_text_only else payload.mode
+        text_modes = ("text", "preview", "album")
+        can_edit_text = (
+            (prev_mode in text_modes and target_mode in ("text", "preview"))
+            or (prev_mode == "album" and target_mode == "album")
+        )
+        try:
+            if can_edit_text:
+                preview = payload.photos[0] if target_mode == "preview" and payload.photos else None
+                req: dict[str, Any] = {
+                    "chat_id": chat_id, "message_id": int(mid), "text": payload.text,
+                    "parse_mode": "HTML", "link_preview_options": _lpo(preview),
+                }
+                if markup:
+                    req["reply_markup"] = markup
+                await self._api("editMessageText", req)
+                self.core.store.delivery_save(self.name, dkey, root_id, mid, mode=target_mode)
+                return "edited"
+            if prev_mode == "photo" and target_mode == "photo":
+                req = {
+                    "chat_id": chat_id, "message_id": int(mid), "caption": payload.text,
+                    "parse_mode": "HTML", "show_caption_above_media": True,
+                }
+                if markup:
+                    req["reply_markup"] = markup
+                await self._api("editMessageCaption", req)
+                self.core.store.delivery_save(self.name, dkey, root_id, mid, mode="photo")
+                return "edited"
+        except TelegramAPIError as e:
+            if e.status_code == 400:
+                if "message is not modified" in e.description.lower():
+                    return "edited"
+                log.debug("telegram edit fallback to new message for %s (%s)", chat_id, e.description)
+                return "deleted"
+            raise
+        return "mismatch"
+
+    async def _send_payload(
+        self,
+        chat_id: str,
+        thread_id: str | None,
+        tweet_id: str,
+        payload: TelegramPayload,
+        *,
+        root_tweet_id: str | None = None,
+    ) -> bool:
         base: dict[str, Any] = {"chat_id": chat_id}
         if thread_id:
             base["message_thread_id"] = int(thread_id)
         markup = {"inline_keyboard": payload.buttons} if payload.buttons else None
+        root_id = root_tweet_id or tweet_id
+        dkey = f"{chat_id}:{thread_id}" if thread_id else chat_id
+        existing = self.core.store.delivery_get(self.name, dkey, root_id)
 
-        async def _send_text(*, preview_url: str | None = None) -> None:
-            lpo: dict[str, Any] = (
-                {"url": preview_url, "prefer_large_media": True, "show_above_text": False}
-                if preview_url
-                else {"is_disabled": True}
-            )
-            req: dict[str, Any] = {**base, "text": payload.text, "parse_mode": "HTML", "link_preview_options": lpo}
+        def _save(res: Any, mode: str) -> None:
+            if isinstance(res, dict) and res.get("message_id") is not None:
+                self.core.store.delivery_save(self.name, dkey, root_id, str(res["message_id"]), mode=mode)
+
+        async def _send_text(*, preview_url: str | None = None, save_mode: str = "text") -> None:
+            req: dict[str, Any] = {**base, "text": payload.text, "parse_mode": "HTML", "link_preview_options": _lpo(preview_url)}
             if markup:
                 req["reply_markup"] = markup
-            await self._api("sendMessage", req)
+            _save(await self._api("sendMessage", req), save_mode)
 
         text_sent = False
 
         async def _send(as_text_only: bool = False) -> None:
-            nonlocal text_sent
+            nonlocal existing, text_sent
+            if not text_sent and existing is not None:
+                mid, prev_mode = existing
+                outcome = await self._edit_existing(
+                    chat_id, dkey, root_id, mid, prev_mode, payload, markup, as_text_only=as_text_only
+                )
+                if outcome == "edited":
+                    text_sent = True
+                    return
+                if outcome == "deleted":
+                    existing = None
             if as_text_only or payload.mode == "text":
                 if not text_sent:
-                    await _send_text()
+                    await _send_text(save_mode="text")
                     text_sent = True
             elif payload.mode == "photo" and payload.photos:
                 req: dict[str, Any] = {
-                    **base,
-                    "photo": payload.photos[0],
-                    "caption": payload.text,
-                    "parse_mode": "HTML",
-                    "show_caption_above_media": True,
+                    **base, "photo": payload.photos[0], "caption": payload.text,
+                    "parse_mode": "HTML", "show_caption_above_media": True,
                 }
                 if markup:
                     req["reply_markup"] = markup
-                await self._api("sendPhoto", req)
+                _save(await self._api("sendPhoto", req), "photo")
                 text_sent = True
             elif payload.mode == "preview" and payload.photos:
                 if not text_sent:
-                    await _send_text(preview_url=payload.photos[0])
+                    await _send_text(preview_url=payload.photos[0], save_mode="preview")
                     text_sent = True
             elif payload.mode == "album" and payload.photos:
                 if not text_sent:
-                    await _send_text()
+                    await _send_text(save_mode="album")
                     text_sent = True
                 try:
                     await self._api("sendMediaGroup", {**base, "media": [{"type": "photo", "media": u} for u in payload.photos]})
@@ -578,7 +656,7 @@ class TelegramSubservice:
                     raise
             else:
                 if not text_sent:
-                    await _send_text()
+                    await _send_text(save_mode="text")
                     text_sent = True
 
         async def _send_with_fallback() -> None:

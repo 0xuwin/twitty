@@ -141,6 +141,22 @@ class TestAccountAndChannelStore:
         assert {c["name"]: c for c in store.channel_list()}["dc1"]["enabled"] is True
 
         store.sub_add(target="alice", account_name="main", channel_name="dc1", dest={"channel_id": "1"})
+        store.delivery_save("dc1", "1", "100", "msg-1", mode="text")
         store.channel_del("dc1")
         assert [c["name"] for c in store.channel_list()] == ["dc2"]
         assert store.sub_list(channel_name="dc1") == []
+        assert store.delivery_get("dc1", "1", "100") is None
+
+    def test_delivered_message_roundtrip_and_dual_bound_pruning(self, store: Store):
+        store.delivery_save("tg", "-1001", "10", "m1", mode="text", max_rows=2, prune_interval=0.0)
+        store.delivery_save("tg", "-1001", "20", "m2", mode="photo", max_rows=2, prune_interval=0.0)
+        store.delivery_save("tg", "-1001", "30", "m3", mode="text", max_rows=2, prune_interval=0.0)
+        assert store.delivery_get("tg", "-1001", "10") is None  # evicted by max_rows=2
+        assert store.delivery_get("tg", "-1001", "20") == ("m2", "photo")
+        assert store.delivery_get("tg", "-1001", "30") == ("m3", "text")
+
+        # Update existing root_tweet_id in place, then expire deterministically via negative TTL margin
+        store.delivery_save("tg", "-1001", "30", "m3-new", mode="preview")
+        assert store.delivery_get("tg", "-1001", "30") == ("m3-new", "preview")
+        store.prune_deliveries(ttl_ns=-1_000_000_000)
+        assert store.delivery_get("tg", "-1001", "30") is None

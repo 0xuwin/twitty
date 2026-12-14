@@ -84,6 +84,7 @@ class Tweet:
     quoted_media: Media = field(default_factory=Media)
     media: Media = field(default_factory=Media)
     created_ts: float | None = None
+    root_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.created_ts is None:
@@ -97,6 +98,10 @@ class Tweet:
     @property
     def canonical_url(self) -> str:
         return self.retweeted_url or self.url
+
+    @property
+    def edit_root_id(self) -> str:
+        return self.root_id or self.id
 
 
 def _extract_ondemand_hash(html: str) -> str | None:
@@ -330,6 +335,43 @@ def _needs_hydration(text: str | None) -> bool:
     return (text.endswith("…") and _x_weighted_len(text) >= 220) or bool(_ARTICLE_URL_RE.match(text.strip()))
 
 
+def _extract_edit_root_id(t) -> str | None:
+    """Return initial tweet ID only when edit_control explicitly includes `t.id` (prevents nested-tweet leakage)."""
+    tid = str(getattr(t, "id", "") or "")
+    if not tid:
+        return None
+
+    def _from_ids(ids) -> str | None:
+        if not ids:
+            return None
+        norm = [str(x) for x in ids]
+        return norm[0] if tid in norm else None
+
+    if (ec := getattr(t, "edit_control", None)) is not None:
+        if root := _from_ids(getattr(ec, "tweet_ids", None)):
+            return root
+
+    raw = getattr(t, "_raw", None)
+    if not isinstance(raw, dict):
+        return None
+    # GraphQL tweet_detail layout (including TweetWithVisibilityResults wrapper)
+    res = (((raw.get("content") or {}).get("itemContent") or {}).get("tweet_results") or {}).get("result")
+    if isinstance(res, dict) and isinstance(res.get("tweet"), dict):
+        res = res["tweet"]
+    ec_d = res.get("edit_control") if isinstance(res, dict) else raw.get("edit_control")
+    if isinstance(ec_d, dict):
+        init = ec_d.get("edit_control_initial") or ec_d
+        if isinstance(init, dict) and (root := _from_ids(init.get("edit_tweet_ids"))):
+            return root
+    # v1.1 notifications ext.editControl layout (camelCase)
+    ext_ec = (((raw.get("ext") or {}).get("editControl") or {}).get("r") or {}).get("ok")
+    if isinstance(ext_ec, dict):
+        init = ext_ec.get("initial") or ext_ec
+        if isinstance(init, dict) and (root := _from_ids(init.get("editTweetIds"))):
+            return root
+    return None
+
+
 def _parse_tweet(t, *, by_id: dict[str, object] | None = None) -> Tweet:
     rt = getattr(t, "retweeted_tweet", None) or (by_id.get(str(rt_id)) if by_id and (rt_id := _raw(t, "retweeted_status_id_str")) else None)
     is_rt = bool(getattr(t, "is_retweet", False) or rt is not None or _raw(t, "retweeted_status_id_str"))
@@ -372,6 +414,7 @@ def _parse_tweet(t, *, by_id: dict[str, object] | None = None) -> Tweet:
         author, dt.isoformat(),
         _norm_x(getattr(t, "url", None) or f"https://x.com/{author.username}/status/{t.id}"),
         is_rt, bool(q) and not is_rt, rt_author, rt_url, q_text, q_author, q_url, q_media, media, dt.timestamp(),
+        None if is_rt else _extract_edit_root_id(t),
     )
 
 
@@ -471,9 +514,9 @@ class TwitterClient:
                 continue
         return out
 
-    async def hydrate_long_tweet(self, tweet: Tweet) -> Tweet:
-        """Fetch full X Premium note_tweet / X Article text when notifications only include a stub."""
-        need_main = _needs_hydration(tweet.text)
+    async def hydrate_long_tweet(self, tweet: Tweet, *, check_edit: bool = False) -> Tweet:
+        """Fetch full note_tweet / X Article text (and edit_control root ID when within X's edit window)."""
+        need_main = _needs_hydration(tweet.text) or (check_edit and not tweet.is_retweet and tweet.root_id is None)
         need_quote = _needs_hydration(tweet.quoted_text)
         if not (need_main or need_quote):
             return tweet
@@ -482,6 +525,8 @@ class TwitterClient:
             main_id = tweet.canonical_url.rstrip("/").rsplit("/", 1)[-1]
             try:
                 full = _parse_tweet(await self.call("tweet_detail", main_id))
+                if not tweet.is_retweet and full.root_id:
+                    tweet.root_id = full.root_id
                 if len(full.text) > len(tweet.text):
                     tweet.text = full.text
                 if full.quoted_text and len(full.quoted_text) > len(tweet.quoted_text or ""):

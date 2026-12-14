@@ -18,6 +18,7 @@ log = setup_logger("twitty.engine")
 _POLL_TIMEOUT = 45.0
 _HYDRATE_TIMEOUT = 8.0
 _HYDRATE_CONCURRENCY = 3
+_EDIT_WINDOW_S = 3900.0  # X allows editing within 60 minutes; add 5 min buffer
 
 
 def _is_pool_timeout(exc: BaseException) -> bool:
@@ -314,10 +315,12 @@ class NotificationsFeed:
         client = self.core.accounts.get(account_name)
         hydrate_sem = asyncio.Semaphore(_HYDRATE_CONCURRENCY)
 
-        async def _hydrate(tw: Tweet) -> Tweet:
+        async def _hydrate(tw: Tweet, *, check_edit: bool = False) -> Tweet:
             async with hydrate_sem:
                 try:
-                    return await asyncio.wait_for(client.hydrate_long_tweet(tw), timeout=_HYDRATE_TIMEOUT)
+                    return await asyncio.wait_for(
+                        client.hydrate_long_tweet(tw, check_edit=check_edit), timeout=_HYDRATE_TIMEOUT
+                    )
                 except TimeoutError:
                     log.debug("hydration timed out for tweet %s; delivering truncated text", tw.id)
                     return tw
@@ -342,14 +345,29 @@ class NotificationsFeed:
                         cands = by_author.get(tgt)
                         if not cands:
                             continue
-                        fresh = self.dedup.filter_new(
-                            cands, self.core.store.get_watermark(tgt, account_name), scope=account_name, commit=False
-                        )
+                        wm = self.core.store.get_watermark(tgt, account_name)
+                        fresh = self.dedup.filter_new(cands, wm, scope=account_name, commit=False)
                         if fresh:
-                            fresh = list(await asyncio.gather(*(_hydrate(t) for t in fresh)))
+                            wm_ts, wm_id = _parse_watermark(wm)
+                            # Ignore seeded watermarks (no prior tweet ID) and never let retweets advance edit window.
+                            ref_ts = wm_ts if wm_id is not None else None
+                            to_hydrate: list[tuple[Tweet, bool]] = []
+                            for t in fresh:
+                                t_ts = t.created_ts if t.created_ts is not None else _iso_ts(t.created_on)
+                                maybe_edit = (
+                                    (not t.is_retweet)
+                                    and (t.root_id is None)
+                                    and (ref_ts is not None)
+                                    and (t_ts - ref_ts) <= _EDIT_WINDOW_S
+                                )
+                                to_hydrate.append((t, maybe_edit))
+                                if not t.is_retweet:
+                                    ref_ts = t_ts
+                            fresh = list(await asyncio.gather(*(_hydrate(t, check_edit=me) for t, me in to_hydrate)))
                             wm_updates.append((tgt, account_name, format_watermark(fresh[-1])))
                             emitted_keys.extend(make_seen_key(t.id, account_name) for t in fresh)
-                            events.append(NewTweets(target=tgt, account_name=account_name, tweets=fresh))
+                            collapsed = list({t.edit_root_id: t for t in fresh}.values())
+                            events.append(NewTweets(target=tgt, account_name=account_name, tweets=collapsed))
                     if wm_updates:
                         self.core.store.set_watermarks(wm_updates, seen_ids=emitted_keys)
                         self.dedup.mark_seen(emitted_keys)
