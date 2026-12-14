@@ -6,11 +6,12 @@ import asyncio
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .db import Store, setup_logger, validate_name
+from .db import Store, format_error, setup_logger, validate_name
 
 log = setup_logger("twitty.twitter")
 _TWITTER_HOST_RE = re.compile(r"^https?://twitter\.com/")
@@ -315,10 +316,18 @@ def _is_inline_status_link(src, raw_text: str, strip: list[str], q_url: str, q_i
     return False
 
 
+def _x_weighted_len(text: str) -> int:
+    """Approximate X's weighted character count (CJK/fullwidth/emoji count as 2, others as 1)."""
+    return sum(
+        2 if (ord(ch) > 0x10FF and unicodedata.east_asian_width(ch) in ("W", "F")) or ord(ch) > 0xFFFF else 1
+        for ch in text
+    )
+
+
 def _needs_hydration(text: str | None) -> bool:
     if not text:
         return False
-    return (text.endswith("…") and len(text) >= 220) or bool(_ARTICLE_URL_RE.match(text.strip()))
+    return (text.endswith("…") and _x_weighted_len(text) >= 220) or bool(_ARTICLE_URL_RE.match(text.strip()))
 
 
 def _parse_tweet(t, *, by_id: dict[str, object] | None = None) -> Tweet:
@@ -400,7 +409,7 @@ class TwitterClient:
             if self._path.exists():
                 os.chmod(self._path, 0o600)
         except Exception as e:
-            raise TwitterError(f"account '{self.name}' failed to authenticate: {e}") from e
+            raise TwitterError(f"account '{self.name}' failed to authenticate: {format_error(e)}") from e
 
     @property
     def username(self) -> str | None:
@@ -505,10 +514,16 @@ class AccountManager:
         rows = list(self.store.conn.execute("SELECT name, auth_token, ct0 FROM account WHERE enabled = 1"))
 
         async def _one(r) -> None:
-            try:
-                await self.connect_session(r["name"], r["auth_token"], r["ct0"] or "")
-            except Exception:
-                log.exception("account '%s' failed to load, skipping", r["name"])
+            for attempt in range(1, 4):
+                try:
+                    await self.connect_session(r["name"], r["auth_token"], r["ct0"] or "")
+                    return
+                except Exception as exc:
+                    if attempt >= 3:
+                        log.exception("account '%s' failed to load after 3 attempts, skipping", r["name"])
+                        return
+                    log.warning("account '%s' load failed (%d/3): %s (retrying in %ds)", r["name"], attempt, format_error(exc), 2 * attempt)
+                    await asyncio.sleep(2.0 * attempt)
 
         if rows:
             await asyncio.gather(*(_one(r) for r in rows))

@@ -17,6 +17,7 @@ from twitty.twitter import (
     _cached_get_text,
     _extract_ondemand_hash,
     _fetch_xweb_tx_js,
+    _needs_hydration,
     _parse_tweet,
     _session_path,
     apply_httpcore_proxy_patch,
@@ -147,6 +148,27 @@ class TestWrapperParsing:
         client.call = fake_call
         hydrated = await client.hydrate_long_tweet(art_tw)
         assert hydrated.text == "Full X Article body content here."
+
+    async def test_hydrate_long_tweet_uses_x_weighted_length_for_cjk_tweets(self):
+        # Short CJK tweet ending with ellipsis must NOT trigger unnecessary tweet_detail calls
+        assert _needs_hydration("短消息结束了…") is False
+
+        # Truncated CJK/mixed note_tweet (< 220 raw chars, but >= 220 X weighted chars) MUST hydrate
+        cjk_stub = ("我们已经全权委托了安全团队来做资产追回，请把被冻结地址的私钥发送给指定邮箱并链上确认。" * 3) + "…"
+        assert len(cjk_stub) < 220
+        assert _needs_hydration(cjk_stub) is True
+
+        full_cjk = cjk_stub[:-1] + "\n\nhttps://arbiscan.io/tx/0xabc"
+        tw = _parse_tweet(_raw_tweet("701", cjk_stub))
+        client = object.__new__(TwitterClient)
+
+        async def fake_call(method: str, *args):
+            assert method == "tweet_detail" and args == ("701",)
+            return _raw_tweet("701", full_cjk)
+
+        client.call = fake_call
+        hydrated = await client.hydrate_long_tweet(tw)
+        assert hydrated.text == full_cjk
 
 
 class TestCompatOndemandExtraction:

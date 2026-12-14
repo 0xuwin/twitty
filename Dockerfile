@@ -21,7 +21,7 @@ RUN uv sync --frozen --no-dev --no-editable
 
 FROM ${PYTHON_IMAGE} AS runtime
 
-ARG VERSION=0.1.2
+ARG VERSION=0.1.3
 LABEL org.opencontainers.image.title="twitty" \
       org.opencontainers.image.description="Twitter/X tracking and multi-channel notification platform." \
       org.opencontainers.image.version="${VERSION}" \
